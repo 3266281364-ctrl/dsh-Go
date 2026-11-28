@@ -71,9 +71,10 @@ struct IOSPhoneOperation {
       }
       try optionalBool("submit")
     case .scroll:
-      allowed = ["screen", "id", "direction"]
+      allowed = ["screen", "id", "direction", "count"]
       _ = try requiredString("screen", limit: 96)
       if parameters["id"] != nil { _ = try integer("id", in: 1...400) }
+      if parameters["count"] != nil { _ = try integer("count", in: 1...3) }
       guard ["up", "down", "left", "right"].contains(try requiredString("direction", limit: 16)) else {
         throw IOSPhoneOperationError(message: "滚动方向无效。")
       }
@@ -103,7 +104,8 @@ struct IOSPhoneOperation {
   var usesClipboard: Bool { method == .type && text?.utf8.contains(where: { $0 >= 128 }) == true }
   var submits: Bool { parameters["submit"] as? Bool == true }
   var pages: Int { parameters["max_pages"] as? Int ?? 10 }
-  var watchDuration: Int { parameters["duration"] as? Int ?? 8 }
+  var scrollCount: Int { parameters["count"] as? Int ?? 1 }
+  var watchDuration: Int { parameters["duration"] as? Int ?? 6 }
   var watchFrames: Int { parameters["frames"] as? Int ?? 6 }
   var watchAudio: Bool { parameters["audio"] as? Bool ?? true }
 
@@ -145,7 +147,8 @@ struct IOSPhoneOperation {
       }
       return message
     case .scroll:
-      return "按 \(parameters["direction"] as? String ?? "down") 方向滚动一次，再读取新屏幕。CoreDevice 的编号表示 OCR 文字框，不能证明它是一个列表。" + target
+      let times = scrollCount > 1 ? "连续 \(scrollCount) 次" : "一次"
+      return "按 \(parameters["direction"] as? String ?? "down") 方向滚动\(times)，再读取新屏幕。CoreDevice 的编号表示 OCR 文字框，不能证明它是一个列表。" + target
     case .collect:
       return "围绕编号 \(parameters["list"] as? Int ?? 0) 的横向位置，最多读取 \(pages) 页并向下滚动 \(max(0, pages - 1)) 次；收集文字发送给本次会话。滚动会改变界面。" + target
     case .key:

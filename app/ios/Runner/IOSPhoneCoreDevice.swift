@@ -228,7 +228,7 @@ final class IOSPhoneCoreDevice: NSObject {
         active = run; observed = run
         begin(run, allowDDIMount: allowDDIMount)
       }
-      do { try await Task.sleep(nanoseconds: 50_000_000) }
+      do { try await Task.sleep(nanoseconds: 15_000_000) }
       catch { break }
     }
     if let observed, active === observed { stop(observed) }
@@ -271,7 +271,7 @@ final class IOSPhoneCoreDevice: NSObject {
       // before request() returns. A stored result is not authority to report a
       // success after this exact owner/call has ceased to be current.
       if let reply = pending.reply { return reply }
-      do { try await Task.sleep(nanoseconds: 20_000_000) }
+      do { try await Task.sleep(nanoseconds: 5_000_000) }
       catch { /* Next iteration cancels the exact request and retires its owner. */ }
     }
   }

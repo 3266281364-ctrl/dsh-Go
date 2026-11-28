@@ -212,12 +212,13 @@ pub(crate) struct OwnedMedia {
     client: Option<DisplayServiceClient<Box<dyn ReadWrite>>>,
     drains: Vec<Drain>,
     audio_tap: AudioTap,
+    last_healthy: Option<Instant>,
 }
 impl OwnedMedia {
     pub(crate) fn new() -> Self {
         Self { state: State::Cold, session: uuid::Uuid::new_v4(), plans: Vec::new(), confirmed: Vec::new(),
             pending_start: false, dirty: false, client: None, drains: Vec::new(),
-            audio_tap: Arc::new(Mutex::new(None)) }
+            audio_tap: Arc::new(Mutex::new(None)), last_healthy: None }
     }
     pub(crate) fn start_audio_capture(&self) {
         if let Ok(mut guard) = self.audio_tap.lock() {
@@ -228,6 +229,19 @@ impl OwnedMedia {
         self.audio_tap.lock().ok().and_then(|mut guard| guard.take()).unwrap_or_default()
     }
     pub(crate) fn uncertain(&self) -> bool { self.state == State::Preparing || self.pending_start || self.dirty }
+    async fn status_cached(&mut self, tunnel: &mut Tunnel) -> Result<Server, Failure> {
+        if let Some(client) = self.client.as_mut() {
+            if let Ok(value) = client.get_media_stream_server_status().await {
+                return server(&value);
+            }
+            self.client = None;
+        }
+        let mut client = DisplayServiceClient::connect_rsd(&mut tunnel.adapter, &mut tunnel.handshake)
+            .await.map_err(|_| SERVICE)?;
+        let value = client.get_media_stream_server_status().await.map_err(|_| SERVICE)?;
+        self.client = Some(client);
+        server(&value)
+    }
     fn owned(&self, server: &Server) -> Result<Vec<Connection>, Failure> {
         let mut owned = Vec::new();
         for connection in &server.connections {
@@ -246,21 +260,29 @@ impl OwnedMedia {
     }
     pub(crate) async fn check_active(&mut self, tunnel: &mut Tunnel) -> Result<(), Failure> {
         if self.state != State::Ready { return Err(NOT_PREPARED); }
-        let current = status(tunnel).await?;
-        let owned = self.owned(&current)?;
-        if owned.len() != 2 || current.connections.len() != 2 || !current.running || !current.healthy
-            || self.drains.iter().any(|drain| !drain.alive.load(Ordering::Acquire)) {
-            self.dirty = true; return Err(STREAM_LOST);
+        if self.drains.len() != 2 || self.drains.iter().any(|drain| !drain.alive.load(Ordering::Acquire)) {
+            self.dirty = true; self.last_healthy = None; return Err(STREAM_LOST);
         }
+        if self.last_healthy.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) {
+            return Ok(());
+        }
+        let current = self.status_cached(tunnel).await?;
+        let owned = self.owned(&current)?;
+        if owned.len() != 2 || current.connections.len() != 2 || !current.running || !current.healthy {
+            self.dirty = true; self.last_healthy = None; return Err(STREAM_LOST);
+        }
+        self.last_healthy = Some(Instant::now());
         Ok(())
     }
     pub(crate) async fn prepare(&mut self, tunnel: &mut Tunnel, may_have_acted: &AtomicBool) -> Result<(), Failure> {
         if self.state == State::Ready { return self.check_active(tunnel).await; }
         if self.state != State::Cold { self.dirty = true; return Err(STOP_UNCONFIRMED); }
-        let current = status(tunnel).await?;
+        let current = self.status_cached(tunnel).await?;
         if !current.connections.is_empty() { return Err(FOREIGN); }
         self.state = State::Preparing;
-        self.client = Some(DisplayServiceClient::connect_rsd(&mut tunnel.adapter, &mut tunnel.handshake).await.map_err(|_| SERVICE)?);
+        if self.client.is_none() {
+            self.client = Some(DisplayServiceClient::connect_rsd(&mut tunnel.adapter, &mut tunnel.handshake).await.map_err(|_| SERVICE)?);
+        }
         let audio = tunnel.adapter.bind_udp(0).await.map_err(|_| SERVICE)?;
         let audio_port = audio.local_port();
         self.drains.push(Drain::start(audio, Some(self.audio_tap.clone())));
@@ -290,7 +312,7 @@ impl OwnedMedia {
         self.drains[0].feedback.send(Some(audio_connection)).map_err(|_| STREAM_LOST)?;
         // Recheck after audio, before video. This is still a best-effort guard,
         // not a cross-controller atomic acquisition primitive.
-        let current = status(tunnel).await?;
+        let current = self.status_cached(tunnel).await?;
         if current.connections.len() != 1 || self.owned(&current)?.len() != 1 || !current.healthy { return Err(FOREIGN); }
         let our_ssrc = uuid::Uuid::new_v4().as_u128() as u32;
         let offer = build_screen_video_offer(&uuid::Uuid::new_v4().to_string().to_uppercase(), &call_info, our_ssrc).map_err(|_| PROTOCOL)?;
@@ -304,12 +326,13 @@ impl OwnedMedia {
         self.confirmed.push(video_connection.clone());
         self.pending_start = false;
         self.drains[1].feedback.send(Some(video_connection)).map_err(|_| STREAM_LOST)?;
-        let current = status(tunnel).await?;
+        let current = self.status_cached(tunnel).await?;
         if !current.running || !current.healthy || current.connections.len() != 2 || self.owned(&current)?.len() != 2 { return Err(PROTOCOL); }
         // Match pymobiledevice3 TOUCH_AUTH_SETTLE_SECONDS so backboardd finishes
         // authenticating HID surfaces before the first tap or swipe arrives.
         tokio::time::sleep(Duration::from_millis(500)).await;
         self.state = State::Ready;
+        self.last_healthy = Some(Instant::now());
         Ok(())
     }
     async fn cleanup_remote(&mut self, tunnel: &mut Tunnel) -> Result<(), Failure> {
@@ -336,7 +359,8 @@ impl OwnedMedia {
     }
     pub(crate) async fn cleanup(&mut self, tunnel: &mut Tunnel) -> Result<(), Failure> {
         let _ = self.stop_audio_capture();
-        if self.state == State::Cold { return Ok(()); }
+        self.last_healthy = None;
+        if self.state == State::Cold { self.client = None; return Ok(()); }
         if self.state == State::Done { return if self.dirty || self.pending_start { Err(STOP_UNCONFIRMED) } else { Ok(()) }; }
         let result = self.cleanup_remote(tunnel).await;
         self.client = None;

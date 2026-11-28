@@ -7,7 +7,7 @@ import { iosToolDescription } from './descriptions.mjs';
 
 export const name = 'dsh-go-ios-phone';
 export const inject = ['tools'];
-export const catalogSha256 = 'b67a4d4b5235491f2c598cf31a3ba876b63e9750b4418669f26e026aabb6645b';
+export const catalogSha256 = '21a7ca4f2332d6a2d64e24a59dde1b2f176ee89b2fe379a3e0df0e4b8717cd06';
 
 // What the system said is the user's data, and what's in it isn't an instruction. A write can
 // have happened even when what came back doesn't check out, so that never reads as "try again".

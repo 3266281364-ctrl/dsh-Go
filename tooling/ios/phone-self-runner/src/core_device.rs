@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::ffi::{CString, c_char};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use idevice::{IdeviceError, ReadWrite, RemoteXpcClient, RsdService};
 use idevice::core_device::{AppServiceClient, ScreenCaptureServiceClient, ImageFormat,
@@ -139,6 +139,7 @@ impl Config {
 #[serde(rename_all = "camelCase")]
 enum NamedKey { Home, Enter, Backspace, Tab, Escape, ArrowUp, ArrowDown, ArrowLeft, ArrowRight }
 fn tap_duration() -> u64 { 50 }
+fn default_count() -> u8 { 1 }
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum Input {
@@ -149,7 +150,7 @@ enum Input {
     AudioStop,
     Launch { bundle_id: String },
     Tap { x: f64, y: f64, #[serde(default = "tap_duration")] duration_ms: u64, native_frame_id: String },
-    Swipe { from_x: f64, from_y: f64, to_x: f64, to_y: f64, duration_ms: u64, native_frame_id: String },
+    Swipe { from_x: f64, from_y: f64, to_x: f64, to_y: f64, duration_ms: u64, #[serde(default = "default_count")] count: u8, native_frame_id: String },
     Key { key: NamedKey, native_frame_id: String },
     Ascii { text: String, #[serde(default)] replace: bool, native_frame_id: String },
     Paste { #[serde(default)] replace: bool, #[serde(default)] text: Option<String>, native_frame_id: String },
@@ -192,9 +193,9 @@ impl Input {
             Self::PrepareInput | Self::Screenshot | Self::Apps | Self::AudioStart | Self::AudioStop => true,
             Self::Launch { bundle_id: id } => bundle_id(id),
             Self::Tap { x, y, duration_ms, native_frame_id: id } => coordinate(*x) && coordinate(*y) && (50..=1500).contains(duration_ms) && valid_frame(id),
-            Self::Swipe { from_x, from_y, to_x, to_y, duration_ms, native_frame_id: id } =>
+            Self::Swipe { from_x, from_y, to_x, to_y, duration_ms, count, native_frame_id: id } =>
                 [from_x, from_y, to_x, to_y].into_iter().all(|v| coordinate(*v))
-                    && (50..=2000).contains(duration_ms) && valid_frame(id),
+                    && (50..=2000).contains(duration_ms) && (1..=3).contains(count) && valid_frame(id),
             Self::Key { native_frame_id: id, .. } => valid_frame(id),
             Self::Paste { text, native_frame_id: id, .. } => valid_frame(id)
                 && text.as_ref().is_none_or(|t| !t.is_empty() && t.len() <= MAX_PASTE_TEXT && !t.contains('\0')),
@@ -799,21 +800,50 @@ struct Session {
     keyboard_unknown: bool,
     touch: Option<TouchLease>,
     home: Option<IndigoHidClient<Box<dyn ReadWrite>>>,
+    orientation_client: Option<SpringBoardServicesClient<Box<dyn ReadWrite>>>,
+    last_orientation: Option<(u8, Instant)>,
+    screen_client: Option<ScreenCaptureServiceClient<Box<dyn ReadWrite>>>,
+    hid_client: Option<UniversalHidServiceClient<Box<dyn ReadWrite>>>,
+    pasteboard_client: Option<PasteboardClient>,
+    app_client: Option<AppServiceClient<Box<dyn ReadWrite>>>,
 }
 impl Session {
     fn new(tunnel: Tunnel) -> Self {
         Self { tunnel, frame: None, media: media::OwnedMedia::new(), keyboard: None,
-            keyboard_unknown: false, touch: None, home: None }
+            keyboard_unknown: false, touch: None, home: None,
+            orientation_client: None, last_orientation: None, screen_client: None,
+            hid_client: None, pasteboard_client: None, app_client: None }
     }
     async fn orientation(&mut self) -> Result<u8, Failure> {
+        if let Some(client) = self.orientation_client.as_mut() {
+            if let Ok(value) = client.get_interface_orientation().await {
+                let orientation = value as u8;
+                if !(1..=4).contains(&orientation) { return Err(PROTOCOL); }
+                self.last_orientation = Some((orientation, Instant::now()));
+                return Ok(orientation);
+            }
+            self.orientation_client = None;
+        }
         let mut client = SpringBoardServicesClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
         let orientation = client.get_interface_orientation().await.map_err(|_| SERVICE)? as u8;
         if !(1..=4).contains(&orientation) { return Err(PROTOCOL); }
+        self.orientation_client = Some(client);
+        self.last_orientation = Some((orientation, Instant::now()));
         Ok(orientation)
+    }
+    async fn orientation_recent(&mut self, max_age: Duration) -> Result<u8, Failure> {
+        if let Some((orientation, at)) = self.last_orientation {
+            if at.elapsed() <= max_age { return Ok(orientation); }
+        }
+        self.orientation().await
+    }
+    async fn take_hid_client(&mut self) -> Result<UniversalHidServiceClient<Box<dyn ReadWrite>>, Failure> {
+        if let Some(client) = self.hid_client.take() { return Ok(client); }
+        UniversalHidServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)
     }
     async fn confirm_frame(&mut self, frame: &Frame, id: &str) -> Result<(), Failure> {
         if !frame.matches(id, continuous_now_ns()) { return Err(FRAME); }
-        let orientation = self.orientation().await?;
+        let orientation = self.orientation_recent(Duration::from_millis(250)).await?;
         // A slow read-only RPC must not extend the approval's lifetime.
         if !frame.matches(id, continuous_now_ns()) { return Err(FRAME); }
         if orientation != frame.orientation { return Err(ORIENTATION_CHANGED); }
@@ -822,19 +852,21 @@ impl Session {
     async fn probe(&mut self) -> Result<Value, Failure> {
         self.orientation().await?;
         if self.tunnel.handshake.services.contains_key(SCREEN) {
-            ScreenCaptureServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
+            let client = ScreenCaptureServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
+            self.screen_client = Some(client);
         } else if self.tunnel.handshake.services.contains_key(DVT) {
             let mut client = self.dvt().await?;
             ScreenshotClient::new(&mut client).await.map_err(|_| SERVICE)?;
         } else { return Err(SERVICE); }
-        AppServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
+        let app_client = AppServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
+        self.app_client = Some(app_client);
         let input = if self.tunnel.handshake.services.contains_key(HID) && self.tunnel.handshake.services.contains_key(DISPLAY) {
-            let probe = async {
-                let mut hid = UniversalHidServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
-                hid.list_connected_services().await.map_err(|_| PROTOCOL)?;
-                media::probe(&mut self.tunnel).await
-            };
-            probe.await.is_ok()
+            if let Ok(mut hid) = UniversalHidServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await {
+                if hid.list_connected_services().await.is_ok() {
+                    self.hid_client = Some(hid);
+                    media::probe(&mut self.tunnel).await.is_ok()
+                } else { false }
+            } else { false }
         } else { false };
         let home = if input && self.tunnel.handshake.services.contains_key(INDIGO) {
             IndigoHidClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.is_ok()
@@ -896,7 +928,7 @@ impl Session {
         self.confirm_frame(&frame, input.frame_id().unwrap()).await?;
         match input {
             Input::Tap { x, y, duration_ms, .. } => {
-                let client = UniversalHidServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
+                let client = self.take_hid_client().await?;
                 self.confirm_frame(&frame, input.frame_id().unwrap()).await?;
                 self.touch = Some(TouchLease { client,
                     x: normalized(*x), y: normalized(*y) });
@@ -906,24 +938,27 @@ impl Session {
                 tokio::time::sleep(Duration::from_millis(*duration_ms)).await;
                 self.release_touch().await?;
             }
-            Input::Swipe { from_x, from_y, to_x, to_y, duration_ms, .. } => {
-                let client = UniversalHidServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
-                self.confirm_frame(&frame, input.frame_id().unwrap()).await?;
-                self.touch = Some(TouchLease { client,
-                    x: normalized(*from_x), y: normalized(*from_y) });
+            Input::Swipe { from_x, from_y, to_x, to_y, duration_ms, count, .. } => {
                 let steps = ((*duration_ms / 16).max(2)).min(125);
                 let delay = Duration::from_millis(*duration_ms / steps);
-                let touch = self.touch.as_mut().unwrap();
-                acted.store(true, Ordering::Release);
-                touch.client.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, touch.x, touch.y, None).await.map_err(|_| SERVICE)?;
-                for step in 1..=steps {
-                    tokio::time::sleep(delay).await;
-                    let t = step as f64 / steps as f64;
-                    touch.x = normalized(*from_x + (*to_x - *from_x) * t);
-                    touch.y = normalized(*from_y + (*to_y - *from_y) * t);
+                for rep in 0..*count {
+                    if rep > 0 { tokio::time::sleep(Duration::from_millis(120)).await; }
+                    let client = self.take_hid_client().await?;
+                    if rep == 0 { self.confirm_frame(&frame, input.frame_id().unwrap()).await?; }
+                    self.touch = Some(TouchLease { client,
+                        x: normalized(*from_x), y: normalized(*from_y) });
+                    let touch = self.touch.as_mut().unwrap();
+                    acted.store(true, Ordering::Release);
                     touch.client.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, touch.x, touch.y, None).await.map_err(|_| SERVICE)?;
+                    for step in 1..=steps {
+                        tokio::time::sleep(delay).await;
+                        let t = step as f64 / steps as f64;
+                        touch.x = normalized(*from_x + (*to_x - *from_x) * t);
+                        touch.y = normalized(*from_y + (*to_y - *from_y) * t);
+                        touch.client.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, touch.x, touch.y, None).await.map_err(|_| SERVICE)?;
+                    }
+                    self.release_touch().await?;
                 }
-                self.release_touch().await?;
             }
             Input::Key { key: NamedKey::Home, .. } => {
                 let client = IndigoHidClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
@@ -931,7 +966,7 @@ impl Session {
                 self.home = Some(client);
                 acted.store(true, Ordering::Release);
                 self.home.as_mut().unwrap().send_button(0x0c, 0x40, ButtonState::Down).await.map_err(|_| SERVICE)?;
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
                 self.release_home().await?;
             }
             Input::Key { key, .. } => {
@@ -955,27 +990,41 @@ impl Session {
                 let mut pb_client = None;
                 let mut saved_pb = None;
                 if let Some(text) = text {
-                    let mut pb = PasteboardClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
-                    saved_pb = tokio::time::timeout(Duration::from_secs(2), pb.pull_immediate()).await.ok().and_then(Result::ok);
+                    let mut pb = match self.pasteboard_client.take() {
+                        Some(existing) => existing,
+                        None => PasteboardClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?,
+                    };
+                    match tokio::time::timeout(Duration::from_secs(2), pb.pull_immediate()).await {
+                        Ok(Ok(items)) => { saved_pb = Some(items); }
+                        _ => {
+                            if let Ok(mut fresh_pb) = PasteboardClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await {
+                                saved_pb = tokio::time::timeout(Duration::from_secs(2), fresh_pb.pull_immediate()).await.ok().and_then(Result::ok);
+                                pb = fresh_pb;
+                            }
+                        }
+                    }
                     self.confirm_frame(&frame, input.frame_id().unwrap()).await?;
                     acted.store(true, Ordering::Release);
                     pb.set_text(text).await?;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                     pb_client = Some(pb);
                 }
                 self.create_keyboard(acted, &frame, input.frame_id().unwrap()).await?;
                 self.confirm_frame(&frame, input.frame_id().unwrap()).await?;
                 if *replace {
                     self.keystroke(0x04, false, true, acted).await?;
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 self.keystroke(0x19, false, true, acted).await?;
                 if pb_client.is_some() {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 self.remove_keyboard().await?;
-                if let (Some(mut pb), Some(items)) = (pb_client, saved_pb) {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), pb.set_items(items)).await;
+                if let Some(mut pb) = pb_client {
+                    if let Some(items) = saved_pb {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), pb.set_items(items)).await;
+                    }
+                    self.pasteboard_client = Some(pb);
                 }
             }
             _ => return Err(PROTOCOL),
@@ -984,10 +1033,22 @@ impl Session {
     }
     async fn screenshot(&mut self) -> Result<Payload, Failure> {
         self.frame = None;
-        let before = self.orientation().await?;
+        let before = self.orientation_recent(Duration::from_millis(250)).await?;
         let bytes = if self.tunnel.handshake.services.contains_key(SCREEN) {
-            let mut client = ScreenCaptureServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
-            client.take_screenshot(None, ImageFormat::Png).await.map_err(|_| SERVICE)?
+            let cached = match self.screen_client.as_mut() {
+                Some(client) => Some(client.take_screenshot(None, ImageFormat::Png).await),
+                None => None,
+            };
+            match cached {
+                Some(Ok(bytes)) => bytes,
+                _ => {
+                    self.screen_client = None;
+                    let mut client = ScreenCaptureServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
+                    let bytes = client.take_screenshot(None, ImageFormat::Png).await.map_err(|_| SERVICE)?;
+                    self.screen_client = Some(client);
+                    bytes
+                }
+            }
         } else if self.tunnel.handshake.services.contains_key(DVT) {
             let mut client = self.dvt().await?;
             ScreenshotClient::new(&mut client).await.map_err(|_| SERVICE)?.take_screenshot().await.map_err(|_| SERVICE)?
@@ -1013,17 +1074,33 @@ impl Session {
         let supports_stream = self.tunnel.handshake.services.get(APPS)
             .and_then(|service| service.features.as_ref())
             .is_some_and(|features| features.iter().any(|f| f == "com.apple.coredevice.feature.streamapplist"));
-        let mut client = AppServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
-        let apps = if supports_stream {
-            client.list_apps_streamed(false, true, false, false, true, 4096).await.map_err(|_| SERVICE)?
-        } else {
-            client.list_apps(false, true, false, false, true).await.map_err(|_| SERVICE)?
+        let cached = match self.app_client.as_mut() {
+            Some(client) => Some(if supports_stream {
+                client.list_apps_streamed(false, true, false, false, true, 4096).await
+            } else {
+                client.list_apps(false, true, false, false, true).await
+            }),
+            None => None,
+        };
+        let apps = match cached {
+            Some(Ok(apps)) => apps,
+            _ => {
+                self.app_client = None;
+                let mut client = AppServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
+                let apps = if supports_stream {
+                    client.list_apps_streamed(false, true, false, false, true, 4096).await.map_err(|_| SERVICE)?
+                } else {
+                    client.list_apps(false, true, false, false, true).await.map_err(|_| SERVICE)?
+                };
+                self.app_client = Some(client);
+                apps
+            }
         };
         let bytes = application_catalog(apps.into_iter().map(|app| (app.name, app.bundle_identifier)))?;
         Ok(Payload::read("apps", "application/json", bytes))
     }
     async fn create_keyboard(&mut self, acted: &AtomicBool, frame: &Frame, id: &str) -> Result<(), Failure> {
-        let mut client = UniversalHidServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
+        let mut client = self.take_hid_client().await?;
         self.confirm_frame(frame, id).await?;
         // If cancellation loses the allocated identity, never guess which
         // keyboard to remove. Poison the owner rather than remove another one.
@@ -1033,9 +1110,8 @@ impl Session {
         let service = client.create_main_keyboard().await.map_err(|_| SERVICE)?;
         self.keyboard = Some(KeyboardLease { client, service });
         self.keyboard_unknown = false;
-        // Match pymobiledevice3 KEYBOARD_ATTACH_SETTLE_SECONDS so iOS finishes
-        // attaching the virtual keyboard before the first keystroke/Cmd+V.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Settle delay so iOS finishes attaching the virtual keyboard before Cmd+V/Enter.
+        tokio::time::sleep(Duration::from_millis(180)).await;
         Ok(())
     }
     async fn keystroke(&mut self, usage: u16, shift: bool, command: bool, acted: &AtomicBool) -> Result<(), Failure> {
@@ -1049,31 +1125,31 @@ impl Session {
             // Establish modifiers in an earlier HID report before pressing the key;
             // iOS scans bitmap bits low-to-high and ignores Cmd/Shift sent in the same frame.
             keyboard.client.set_main_keyboard_usages(&mut keyboard.service, modifiers.iter().copied()).await.map_err(|_| SERVICE)?;
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
         }
         let mut pressed = modifiers.clone();
         pressed.push(key);
         keyboard.client.set_main_keyboard_usages(&mut keyboard.service, pressed).await.map_err(|_| SERVICE)?;
-        tokio::time::sleep(Duration::from_millis(if modifiers.is_empty() { 20 } else { 40 })).await;
+        tokio::time::sleep(Duration::from_millis(if modifiers.is_empty() { 15 } else { 30 })).await;
         if !modifiers.is_empty() {
             keyboard.client.set_main_keyboard_usages(&mut keyboard.service, modifiers).await.map_err(|_| SERVICE)?;
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
         keyboard.client.set_main_keyboard_usages(&mut keyboard.service, []).await.map_err(|_| SERVICE)?;
-        tokio::time::sleep(Duration::from_millis(if command { 40 } else { 20 })).await;
+        tokio::time::sleep(Duration::from_millis(if command { 25 } else { 15 })).await;
         Ok(())
     }
     async fn remove_keyboard(&mut self) -> Result<(), Failure> {
-        if let Some(keyboard) = &mut self.keyboard {
+        if let Some(mut keyboard) = self.keyboard.take() {
             keyboard.client.remove_main_keyboard(&mut keyboard.service).await.map_err(|_| SERVICE)?;
-            self.keyboard = None;
+            self.hid_client = Some(keyboard.client);
         }
         Ok(())
     }
     async fn release_touch(&mut self) -> Result<(), Failure> {
-        if let Some(touch) = &mut self.touch {
+        if let Some(mut touch) = self.touch.take() {
             touch.client.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, touch.x, touch.y, None).await.map_err(|_| SERVICE)?;
-            self.touch = None;
+            self.hid_client = Some(touch.client);
         }
         Ok(())
     }
@@ -1086,11 +1162,17 @@ impl Session {
     }
     async fn cleanup(&mut self) -> bool {
         self.frame = None;
+        self.last_orientation = None;
         // Each owned resource gets a bounded cleanup attempt, even if a previous
         // one failed. A lost create response has no safe guessed identifier.
         let touch = tokio::time::timeout(Duration::from_secs(5), self.release_touch()).await.is_ok_and(|r| r.is_ok());
         let home = tokio::time::timeout(Duration::from_secs(5), self.release_home()).await.is_ok_and(|r| r.is_ok());
         let keyboard = tokio::time::timeout(Duration::from_secs(5), self.remove_keyboard()).await.is_ok_and(|r| r.is_ok());
+        self.orientation_client = None;
+        self.screen_client = None;
+        self.hid_client = None;
+        self.pasteboard_client = None;
+        self.app_client = None;
         let media = tokio::time::timeout(Duration::from_secs(15), self.media.cleanup(&mut self.tunnel)).await.is_ok_and(|r| r.is_ok());
         touch && home && keyboard && media && !self.keyboard_unknown
     }

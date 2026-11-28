@@ -8,7 +8,7 @@ import { actionFor } from './actions.mjs';
 const catalogBytes = await readFile(new URL('./catalog.json', import.meta.url));
 const catalog = JSON.parse(catalogBytes);
 test('catalog is exact Android JVM serialization, with all thirteen fixed schemas', () => {
-  assert.equal(createHash('sha256').update(catalogBytes).digest('hex'), 'b67a4d4b5235491f2c598cf31a3ba876b63e9750b4418669f26e026aabb6645b');
+  assert.equal(createHash('sha256').update(catalogBytes).digest('hex'), '21a7ca4f2332d6a2d64e24a59dde1b2f176ee89b2fe379a3e0df0e4b8717cd06');
   assert.deepEqual(Buffer.from(JSON.stringify(catalog)), catalogBytes);
   assert.equal(catalog.length, 15);
 });
@@ -128,4 +128,17 @@ test('owner must follow rc.4 Agent.session.id; exact payload is snapshotted and 
   assert.equal(request.owner.sessionId, execution.agent.session.id);
   await bridge.close();
   assert.match((await waiting).content[0].text, /RETIRED/);
+});
+test('long-poll /claim wakes immediately when a new request arrives', async t => {
+  const { bridge, post, execution } = await fixture(t);
+  const started = Date.now();
+  const claimPromise = post('/claim', { waitMs: 2000 });
+  await new Promise(r => setTimeout(r, 25));
+  const waiting = bridge.call('tap', { screen: 's1', id: 1 }, execution);
+  const claimed = await claimPromise;
+  assert.equal(claimed.status, 200);
+  assert.equal(claimed.body.request.action.method, 'tap');
+  assert.ok(Date.now() - started < 500, 'long-poll should wake immediately');
+  await post('/result', { id: claimed.body.request.id, text: 'done', isError: true });
+  await waiting;
 });

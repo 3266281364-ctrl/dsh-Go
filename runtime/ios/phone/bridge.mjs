@@ -24,12 +24,34 @@ export async function createPhoneBridge({ token, runId, timeoutMs = 120000, brow
   if (!/^[0-9a-f]{64}$/.test(token) || typeof runId !== 'string' || !runId) throw new Error('Invalid iOS phone bootstrap');
   const secret = Buffer.from(`Bearer ${token}`);
   const pending = new Map();
+  const claimWaiters = new Set();
   let closed = false;
   const reply = (res, status, value) => {
+    if (res.writableEnded || res.destroyed) return;
     const bytes = Buffer.from(JSON.stringify(value));
     res.writeHead(status, { 'content-type': 'application/json', 'content-length': bytes.length, 'cache-control': 'no-store' });
     res.end(bytes);
   };
+  function claimNext(background) {
+    const occupied = [...pending.values()].some(row => row.state !== 'pending');
+    if (occupied) return null;
+    // With the app away, only what can run with nobody on screen.
+    const row = [...pending.values()].find(row =>
+      row.state === 'pending' && (background !== true || isBrowser(row.request)));
+    if (row) row.state = 'claimed';
+    return row ?? null;
+  }
+  function wakeClaimWaiters() {
+    if (closed || claimWaiters.size === 0) return;
+    for (const waiter of [...claimWaiters]) {
+      const row = claimNext(waiter.background);
+      if (!row) continue;
+      claimWaiters.delete(waiter);
+      clearTimeout(waiter.timer);
+      reply(waiter.res, 200, { request: row.request });
+      break;
+    }
+  }
   function finish(id, value) {
     const row = pending.get(id);
     if (!row) return false;
@@ -37,6 +59,7 @@ export async function createPhoneBridge({ token, runId, timeoutMs = 120000, brow
     clearTimeout(row.timer);
     row.signal.removeEventListener('abort', row.abort);
     row.resolve(value);
+    wakeClaimWaiters();
     return true;
   }
   const server = http.createServer(async (req, res) => {
@@ -56,12 +79,26 @@ export async function createPhoneBridge({ token, runId, timeoutMs = 120000, brow
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       if (body?.runId !== runId || closed) { reply(res, 410, { error: 'retired' }); return; }
       if (req.url === '/claim') {
-        const occupied = [...pending.values()].some(row => row.state !== 'pending');
-        // With the app away, only what can run with nobody on screen.
-        const row = occupied ? undefined : [...pending.values()].find(row =>
-          row.state === 'pending' && (body.background !== true || isBrowser(row.request)));
-        if (row) row.state = 'claimed';
-        reply(res, 200, { request: row?.request ?? null }); return;
+        const row = claimNext(body.background);
+        if (row) { reply(res, 200, { request: row.request }); return; }
+        const waitMs = typeof body.waitMs === 'number' && Number.isFinite(body.waitMs)
+          ? Math.min(4000, Math.max(0, Math.floor(body.waitMs))) : 0;
+        if (waitMs <= 0) { reply(res, 200, { request: null }); return; }
+        // Keep at most one active long-poll waiter per bridge to prevent buildup.
+        for (const stale of [...claimWaiters]) {
+          claimWaiters.delete(stale);
+          clearTimeout(stale.timer);
+          reply(stale.res, 200, { request: null });
+        }
+        const waiter = { background: body.background === true, res, timer: null };
+        waiter.timer = setTimeout(() => {
+          if (claimWaiters.delete(waiter)) reply(res, 200, { request: null });
+        }, waitMs);
+        res.on('close', () => {
+          if (claimWaiters.delete(waiter)) clearTimeout(waiter.timer);
+        });
+        claimWaiters.add(waiter);
+        return;
       }
       const row = pending.get(body.id);
       if (!row) { reply(res, 410, { error: 'retired' }); return; }
@@ -90,7 +127,7 @@ export async function createPhoneBridge({ token, runId, timeoutMs = 120000, brow
       reply(res, 404, { error: 'route' });
     } catch { if (!res.headersSent) reply(res, 400, { error: 'request' }); }
   });
-  server.requestTimeout = 5000;
+  server.requestTimeout = 10000;
   server.headersTimeout = 5000;
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -121,10 +158,16 @@ export async function createPhoneBridge({ token, runId, timeoutMs = 120000, brow
         pending.set(id, { request, resolve, signal, abort, timer, state: 'pending' });
         signal.addEventListener('abort', abort, { once: true });
         if (signal.aborted) abort();
+        else wakeClaimWaiters();
       });
     },
     async close() {
       closed = true;
+      for (const waiter of [...claimWaiters]) {
+        claimWaiters.delete(waiter);
+        clearTimeout(waiter.timer);
+        reply(waiter.res, 410, { error: 'retired' });
+      }
       for (const id of pending.keys()) finish(id, failure('ERR_IOS_PHONE_RETIRED', '本轮引擎已结束；不得重放旧动作。'));
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));

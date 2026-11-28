@@ -26,12 +26,13 @@ final class IOSPhoneBridge: NSObject, URLSessionTaskDelegate {
   private var operation: Task<Void, Never>?
   private var session: URLSession?
   private var finishingPhoneTask = false
+  private var lastStatusCheck = Date.distantPast
   private func makeSession() -> URLSession {
     let config = URLSessionConfiguration.ephemeral
     config.httpCookieStorage = nil
     config.httpShouldSetCookies = false
     config.connectionProxyDictionary = [:]
-    config.timeoutIntervalForRequest = 4
+    config.timeoutIntervalForRequest = 8
     return URLSession(configuration: config, delegate: self, delegateQueue: nil)
   }
   // nativeLibrary is the already loaded DshNodeHost framework handle, retained
@@ -85,7 +86,8 @@ final class IOSPhoneBridge: NSObject, URLSessionTaskDelegate {
       while !Task.isCancelled {
         guard let self, self.runId == generation else { return }
         await self.poll(generation)
-        try? await Task.sleep(nanoseconds: 500_000_000)
+        let delayNs: UInt64 = self.active == nil ? 15_000_000 : 25_000_000
+        try? await Task.sleep(nanoseconds: delayNs)
       }
     }
   }
@@ -197,6 +199,8 @@ final class IOSPhoneBridge: NSObject, URLSessionTaskDelegate {
       if endpoint == nil { endpoint = try readEndpoint() }
       guard endpoint != nil else { return }
       if let request = active {
+        if Date().timeIntervalSince(lastStatusCheck) < 0.45 { return }
+        lastStatusCheck = Date()
         let (status, _) = try await post("status", ["id": request.id])
         guard runId == generation, active?.id == request.id else { return }
         if status == 410 || request.expiresAt <= Date().timeIntervalSince1970 * 1000 {
@@ -213,12 +217,13 @@ final class IOSPhoneBridge: NSObject, URLSessionTaskDelegate {
       // With the app away, only what needs nobody on screen: a turn the system is letting go on
       // can keep browsing a site already approved. The rest waits for the app to come back.
       let inFront = UIApplication.shared.applicationState == .active
-      let (status, bytes) = try await post("claim", ["background": !inFront])
+      let (status, bytes) = try await post("claim", ["background": !inFront, "waitMs": 3000])
       guard runId == generation, runtimeCurrent(), status == 200,
         let request = try JSONDecoder().decode(Claimed.self, from: bytes).request else { return }
       guard request.v == 1, request.runId == generation, UUID(uuidString: request.id) != nil,
         !request.owner.sessionId.isEmpty, !request.owner.callId.isEmpty else { return }
       active = request
+      lastStatusCheck = Date()
       operation = Task { [weak self] in
         guard let self else { return }
         let kind = request.action.kind

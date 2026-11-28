@@ -32,7 +32,7 @@ struct IOSPhoneTargetWait {
 /// Ordinary calls in that task keep working while the target app is foreground.
 /// A new owner, expiry or explicit retirement needs a new foreground grant.
 @MainActor
-final class IOSPhoneTaskConsent {
+final class IOSPhoneTaskConsent: NSObject {
   private struct Owner: Equatable {
     let runID: String
     let sessionID: String
@@ -44,6 +44,7 @@ final class IOSPhoneTaskConsent {
   private var grantedAt: TimeInterval?
   private var grantedUntil: TimeInterval?
   private var lastGrantSample: TimeInterval?
+  private var backgroundEnteredAt: TimeInterval?
   private var grantID = UUID()
   private var expiryWatcher: Task<Void, Never>?
   private var generation = UUID()
@@ -62,12 +63,34 @@ final class IOSPhoneTaskConsent {
     foregroundCheck = isForeground ?? {
       UIApplication.shared.applicationState == .active && UIApplication.shared.isProtectedDataAvailable
     }
+    super.init()
+    if UIApplication.shared.applicationState == .background {
+      backgroundEnteredAt = now()
+    }
+    NotificationCenter.default.addObserver(self, selector: #selector(handleDidEnterBackground),
+      name: UIApplication.didEnterBackgroundNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(handleWillEnterForeground),
+      name: UIApplication.willEnterForegroundNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(handleWillEnterForeground),
+      name: UIApplication.didBecomeActiveNotification, object: nil)
+  }
+
+  deinit {
+    NotificationCenter.default.removeObserver(self)
+  }
+
+  @objc private func handleDidEnterBackground() {
+    backgroundEnteredAt = now()
+  }
+
+  @objc private func handleWillEnterForeground() {
+    backgroundEnteredAt = nil
   }
 
   func retire() {
     expiryWatcher?.cancel(); expiryWatcher = nil; grantID = UUID()
     generation = UUID(); grantOwner = nil; grantedAt = nil; grantedUntil = nil
-    lastGrantSample = nil
+    lastGrantSample = nil; backgroundEnteredAt = nil
     onClipboardRefusal = nil
   }
 
@@ -164,6 +187,15 @@ final class IOSPhoneTaskConsent {
   func waitForTarget(_ request: IOSPhoneRequest, current: () -> Bool) async -> Bool {
     let operation = generation
     targetWaitFailureMessage = "等待目标界面超时，没有派发动作。"
+    if UIApplication.shared.applicationState == .background,
+      UIApplication.shared.isProtectedDataAvailable,
+      !Task.isCancelled, current(), generation == operation, isGranted,
+      request.expiresAt > Date().timeIntervalSince1970 * 1000,
+      let bgAt = backgroundEnteredAt, let sample = now(),
+      sample.isFinite, sample >= bgAt, sample - bgAt >= 0.45 {
+      // App has already been steadily in the background while operating the target app.
+      return true
+    }
     guard var wait = IOSPhoneTargetWait(start: now(),
       requestRemaining: request.expiresAt / 1000 - Date().timeIntervalSince1970) else { return false }
     #if DSH_PHONE_SELF_RUNNER_DIAGNOSTICS
@@ -190,11 +222,12 @@ final class IOSPhoneTaskConsent {
         #endif
         return false
       case .ready:
+        if backgroundEnteredAt == nil { backgroundEnteredAt = now() }
         // Core/XCTest must still capture and validate a fresh frame after this
         // delay. Do not consume or replace the approved observation here.
         return true
       case .waiting:
-        do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return false }
+        do { try await Task.sleep(nanoseconds: 25_000_000) } catch { return false }
       }
     }
   }
