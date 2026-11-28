@@ -294,6 +294,9 @@ impl OwnedMedia {
         self.drains[1].feedback.send(Some(video_connection)).map_err(|_| STREAM_LOST)?;
         let current = status(tunnel).await?;
         if !current.running || !current.healthy || current.connections.len() != 2 || self.owned(&current)?.len() != 2 { return Err(PROTOCOL); }
+        // Match pymobiledevice3 TOUCH_AUTH_SETTLE_SECONDS so backboardd finishes
+        // authenticating HID surfaces before the first tap or swipe arrives.
+        tokio::time::sleep(Duration::from_millis(500)).await;
         self.state = State::Ready;
         Ok(())
     }

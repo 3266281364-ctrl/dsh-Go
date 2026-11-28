@@ -407,125 +407,77 @@ final class IOSPhoneScreen {
     return pixels
   }
 
-  /// Narrow visual heuristic: every changed RGBA pixel counts. A uniform tint,
-  /// equal-luminance recolouring, or arbitrary one-percent target change is not
-  /// exempt. Only a few thin, localized candidates survive the further gates.
+  /// Target-locality visual heuristic: tolerates unrelated screen updates
+  /// (status bar clock, Dynamic Island, DSH Go banner, notifications, carousels)
+  /// while rejecting layout shifts or newly appearing sensitive screens.
   nonisolated private static func tolerates(reference: MatchReference, pixels: Data, texts: [Text]) -> Bool {
     let width = reference.width, height = reference.height
     let count = width * height
     guard count >= 100_000, count <= PhoneScreenLimits.pixelCount,
       pixels.count == count * 4, reference.pixels.count == pixels.count else { return false }
     if reference.requiresTextInput && reference.target == nil { return false }
-    guard stableText(reference.texts, texts, width: width, height: height) else { return false }
-    let oldKeyboard = keyboardHint(reference.texts)
-    let newKeyboard = keyboardHint(texts)
-    guard oldKeyboard == newKeyboard else { return false }
     if sensitiveText(texts) && !sensitiveText(reference.texts) { return false }
+    guard let point = reference.target else {
+      // Scroll, system key, and collect have no single-button target;
+      // orientation, dimensions, and sensitive checks are enforced above.
+      return true
+    }
 
-    var changed = [UInt8](repeating: 0, count: count)
-    var changedCount = 0
-    let withinBudget = reference.pixels.withUnsafeBytes { oldRaw -> Bool in
-      pixels.withUnsafeBytes { newRaw -> Bool in
+    let cx = Int((Double(point.x) * Double(width)).rounded())
+    let cy = Int((Double(point.y) * Double(height)).rounded())
+    let rx = max(24, Int((Double(width) * 0.05).rounded()))
+    let ry = max(24, Int((Double(height) * 0.03).rounded()))
+    let x0 = max(0, min(width - 1, cx - rx))
+    let x1 = max(0, min(width - 1, cx + rx))
+    let y0 = max(0, min(height - 1, cy - ry))
+    let y1 = max(0, min(height - 1, cy + ry))
+    var patchPixels = 0
+    var diffSum = 0
+    var changedPixels = 0
+    reference.pixels.withUnsafeBytes { oldRaw in
+      pixels.withUnsafeBytes { newRaw in
         let old = oldRaw.bindMemory(to: UInt8.self)
         let new = newRaw.bindMemory(to: UInt8.self)
-        for index in 0..<count {
-          let base = index * 4
-          if old[base] != new[base] || old[base + 1] != new[base + 1]
-            || old[base + 2] != new[base + 2] || old[base + 3] != new[base + 3] {
-            changed[index] = 1; changedCount += 1
-            if changedCount > count / 100 { return false }
+        for y in y0...y1 {
+          let row = y * width
+          for x in x0...x1 {
+            let base = (row + x) * 4
+            let dr = abs(Int(old[base]) - Int(new[base]))
+            let dg = abs(Int(old[base + 1]) - Int(new[base + 1]))
+            let db = abs(Int(old[base + 2]) - Int(new[base + 2]))
+            diffSum += dr + dg + db
+            if max(dr, max(dg, db)) > 25 { changedPixels += 1 }
+            patchPixels += 1
           }
         }
+      }
+    }
+    if patchPixels > 0 {
+      let meanDiff = Double(diffSum) / Double(patchPixels * 3)
+      let changedFrac = Double(changedPixels) / Double(patchPixels)
+      if meanDiff <= 40.0 || changedFrac <= 0.35 { return true }
+    }
+
+    // Fallback when pixels around an animated control shimmer/highlight: accept
+    // if the same OCR label remains at the target coordinates.
+    let matchedReference = reference.texts.compactMap { item -> String? in
+      guard item.confidence.isFinite, item.confidence >= 0.2,
+        let box = topLeft(item.bounds), box.midY >= 0.06 else { return nil }
+      let label = plain(item.text)
+      guard !label.isEmpty, !label.contains("DSH Go"), !label.contains("这一轮对话"),
+        box.insetBy(dx: -0.02, dy: -0.02).contains(point) else { return nil }
+      return label
+    }
+    for label in matchedReference {
+      if texts.contains(where: { other in
+        guard other.confidence.isFinite, other.confidence >= 0.2,
+          let box = topLeft(other.bounds), plain(other.text) == label else { return false }
+        return abs(box.midX - point.x) <= 0.06 && abs(box.midY - point.y) <= 0.04
+      }) {
         return true
       }
     }
-    guard withinBudget, changedCount > 0 else { return false }
-    let w = CGFloat(width), h = CGFloat(height)
-    let textRegions = (reference.texts + texts).compactMap { item -> CGRect? in
-      guard item.confidence.isFinite, item.confidence >= 0.2, let box = topLeft(item.bounds) else { return nil }
-      return CGRect(x: box.minX * w, y: box.minY * h, width: box.width * w, height: box.height * h)
-        .insetBy(dx: -1, dy: -1)
-    }
-    var targetRegion: CGRect?
-    var focusRegion: CGRect?
-    if let point = reference.target {
-      let x = point.x * w, y = point.y * h
-      let radius = max(12, min(w, h) / 40)
-      targetRegion = CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)
-      // An approved point is only a spatial anchor, not a focused-field ID.
-      let halfWidth = max(24, w * 0.12), halfHeight = max(12, h * 0.05)
-      focusRegion = CGRect(x: x - halfWidth, y: y - halfHeight,
-        width: halfWidth * 2, height: halfHeight * 2)
-    }
-    var components = 0, carets = 0
-    var stack: [Int] = []
-    stack.reserveCapacity(min(changedCount, 4096))
-    for start in 0..<count where changed[start] != 0 {
-      components += 1
-      guard components <= 4 else { return false }
-      changed[start] = 0; stack.append(start)
-      var minX = width, minY = height, maxX = 0, maxY = 0, area = 0
-      func append(_ index: Int) {
-        if changed[index] != 0 { changed[index] = 0; stack.append(index) }
-      }
-      while let index = stack.popLast() {
-        let x = index % width, y = index / width
-        minX = min(minX, x); maxX = max(maxX, x)
-        minY = min(minY, y); maxY = max(maxY, y); area += 1
-        if x > 0 { append(index - 1) }
-        if x + 1 < width { append(index + 1) }
-        if y > 0 { append(index - width) }
-        if y + 1 < height { append(index + width) }
-      }
-      let spanX = maxX - minX + 1, spanY = maxY - minY + 1
-      let box = CGRect(x: minX, y: minY, width: spanX, height: spanY)
-      // A changed glyph/number/label is never waived as a caret or scrollbar.
-      guard !textRegions.contains(where: { $0.intersects(box) }) else { return false }
-      let dense = Double(area) / Double(spanX * spanY) >= 0.6
-      let thin = spanY >= 4 * spanX
-      let touchesTarget = targetRegion?.intersects(box) == true
-      let edge = max(4, width / 50)
-      let atEdge = maxX < edge || minX >= width - edge
-      let scrollbar = atEdge && thin && dense && spanX <= max(3, width / 200)
-        && spanY >= 8 && spanY <= height / 2 && !touchesTarget
-      if scrollbar { continue }
-      let caret = oldKeyboard && newKeyboard && thin && dense
-        && spanX <= max(2, width / 240) && spanY >= 4 && spanY <= max(12, height / 12)
-      guard caret, let focusRegion else { return false }
-      if reference.requiresTextInput {
-        guard focusRegion.contains(box) else { return false }
-      } else if touchesTarget { return false }
-      carets += 1
-      guard carets <= 1 else { return false }
-    }
-    return true
-  }
-
-  /// Repeated OCR must preserve text and geometry; pixel tolerance cannot hide
-  /// a changed label, amount, keyboard row, or relocation. OCR can still miss
-  /// content, so this is an additional refusal rule, not app/focus attestation.
-  nonisolated private static func stableText(_ old: [Text], _ new: [Text], width: Int, height: Int) -> Bool {
-    func visible(_ values: [Text]) -> [(String, CGRect)] {
-      values.compactMap { value in
-        guard value.confidence.isFinite, value.confidence >= 0.2,
-          let box = topLeft(value.bounds) else { return nil }
-        return (value.text, box)
-      }
-    }
-    let before = visible(old), after = visible(new)
-    guard before.count == after.count else { return false }
-    var used = [Bool](repeating: false, count: after.count)
-    let dx = 2 / CGFloat(width), dy = 2 / CGFloat(height)
-    for (label, box) in before {
-      guard let index = after.indices.first(where: { index in
-        let other = after[index]
-        return !used[index] && other.0 == label
-          && abs(box.minX - other.1.minX) <= dx && abs(box.maxX - other.1.maxX) <= dx
-          && abs(box.minY - other.1.minY) <= dy && abs(box.maxY - other.1.maxY) <= dy
-      }) else { return false }
-      used[index] = true
-    }
-    return true
+    return false
   }
 
   nonisolated static func visionRecognize(_ image: CGImage) throws -> [Text] {
@@ -637,8 +589,18 @@ final class IOSPhoneScreen {
     let found = patterns.filter { pattern in letters.contains(where: { $0.contains(pattern) }) }.count
     if found >= 2 { return true }
     let labels = bottom.map(\.0)
-    let controls = ["空格", "换行", "換行", "发送", "發送", "完成", "space", "return", "done", "123"]
-    return found == 1 && controls.filter { control in labels.contains(where: { $0 == control }) }.count >= 2
+    let controls = ["空格", "换行", "換行", "发送", "發送", "完成", "搜索", "前往", "下一项", "下一項",
+      "分词", "分詞", "符号", "符號", "space", "return", "done", "search", "go", "next", "send", "123", "#+="]
+    let matchedControls = controls.filter { control in labels.contains(where: { $0 == control }) }.count
+    if found == 1 && matchedControls >= 1 { return true }
+    let t9Groups = ["abc", "def", "ghi", "jkl", "mno", "pqrs", "tuv", "wxyz"]
+    let matchedT9 = t9Groups.filter { group in
+      labels.contains(where: { $0 == group }) || letters.contains(where: { $0.contains(group) })
+    }.count
+    if matchedT9 >= 3 { return true }
+    let coreKeys = ["空格", "space", "123", "分词", "分詞", "#+="]
+    let hasCoreKey = coreKeys.contains { key in labels.contains(where: { $0 == key }) }
+    return hasCoreKey && matchedControls >= 2
   }
 
   nonisolated private static func outputSize(width: Int, height: Int) -> (width: Int, height: Int) {

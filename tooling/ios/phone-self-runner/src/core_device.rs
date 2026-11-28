@@ -900,6 +900,9 @@ impl Session {
         let service = client.create_main_keyboard().await.map_err(|_| SERVICE)?;
         self.keyboard = Some(KeyboardLease { client, service });
         self.keyboard_unknown = false;
+        // Match pymobiledevice3 KEYBOARD_ATTACH_SETTLE_SECONDS so iOS finishes
+        // attaching the virtual keyboard before the first keystroke/Cmd+V.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         Ok(())
     }
     async fn keystroke(&mut self, usage: u16, shift: bool, command: bool, acted: &AtomicBool) -> Result<(), Failure> {
