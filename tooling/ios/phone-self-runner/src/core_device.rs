@@ -145,6 +145,8 @@ enum Input {
     PrepareInput,
     Screenshot,
     Apps,
+    AudioStart,
+    AudioStop,
     Launch { bundle_id: String },
     Tap { x: f64, y: f64, #[serde(default = "tap_duration")] duration_ms: u64, native_frame_id: String },
     Swipe { from_x: f64, from_y: f64, to_x: f64, to_y: f64, duration_ms: u64, native_frame_id: String },
@@ -187,7 +189,7 @@ impl Input {
         let input: Self = serde_json::from_slice(bytes).ok()?;
         let valid_frame = |id: &str| uuid::Uuid::parse_str(id).is_ok();
         let valid = match &input {
-            Self::PrepareInput | Self::Screenshot | Self::Apps => true,
+            Self::PrepareInput | Self::Screenshot | Self::Apps | Self::AudioStart | Self::AudioStop => true,
             Self::Launch { bundle_id: id } => bundle_id(id),
             Self::Tap { x, y, duration_ms, native_frame_id: id } => coordinate(*x) && coordinate(*y) && (50..=1500).contains(duration_ms) && valid_frame(id),
             Self::Swipe { from_x, from_y, to_x, to_y, duration_ms, native_frame_id: id } =>
@@ -859,6 +861,15 @@ impl Session {
             }
             Input::Screenshot => return self.screenshot().await,
             Input::Apps => return self.apps().await,
+            Input::AudioStart => {
+                self.media.check_active(&mut self.tunnel).await?;
+                self.media.start_audio_capture();
+                return Ok(Payload::read("audioStart", "application/json", b"{}".to_vec()));
+            }
+            Input::AudioStop => {
+                let bytes = self.media.stop_audio_capture();
+                return Ok(Payload::read("audio", "application/octet-stream", bytes));
+            }
             Input::Launch { bundle_id } => {
                 self.frame = None;
                 let mut client = AppServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;

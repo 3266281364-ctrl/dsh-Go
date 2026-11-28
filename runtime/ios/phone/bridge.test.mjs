@@ -8,9 +8,9 @@ import { actionFor } from './actions.mjs';
 const catalogBytes = await readFile(new URL('./catalog.json', import.meta.url));
 const catalog = JSON.parse(catalogBytes);
 test('catalog is exact Android JVM serialization, with all thirteen fixed schemas', () => {
-  assert.equal(createHash('sha256').update(catalogBytes).digest('hex'), 'ec04e096af7d632e86f9b0e39a28fbf7f74042e1df7b46db825b5cb7bbfe810e');
+  assert.equal(createHash('sha256').update(catalogBytes).digest('hex'), 'b67a4d4b5235491f2c598cf31a3ba876b63e9750b4418669f26e026aabb6645b');
   assert.deepEqual(Buffer.from(JSON.stringify(catalog)), catalogBytes);
-  assert.equal(catalog.length, 13);
+  assert.equal(catalog.length, 15);
 });
 async function fixture(t, timeoutMs = 2000) {
   const token = randomBytes(32).toString('hex'), runId = randomUUID();

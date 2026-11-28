@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,8 @@ const SERVICE: Failure = Failure("ERR_PHONE_CORE_SERVICE_UNAVAILABLE");
 const STREAM_LOST: Failure = Failure("ERR_PHONE_MEDIA_STREAM_LOST");
 const NOT_PREPARED: Failure = Failure("ERR_PHONE_INPUT_NOT_PREPARED");
 const FEATURES: u64 = 140;
+const MAX_AUDIO_CAPTURE: usize = 2 * 1024 * 1024;
+type AudioTap = Arc<Mutex<Option<Vec<u8>>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind { Audio, Video }
@@ -188,13 +190,13 @@ struct Drain { task: JoinHandle<()>, alive: Arc<AtomicBool>, feedback: watch::Se
 struct Alive(Arc<AtomicBool>);
 impl Drop for Alive { fn drop(&mut self) { self.0.store(false, Ordering::Release); } }
 impl Drain {
-    fn start(socket: UdpSocketHandle) -> Self {
+    fn start(socket: UdpSocketHandle, audio_tap: Option<AudioTap>) -> Self {
         let alive = Arc::new(AtomicBool::new(true));
         let live = alive.clone();
         let (feedback, receiver) = watch::channel(None);
         let task = tokio::spawn(async move {
             let _alive = Alive(live);
-            drain(socket, receiver).await;
+            drain(socket, receiver, audio_tap).await;
         });
         Self { task, alive, feedback }
     }
@@ -209,11 +211,21 @@ pub(crate) struct OwnedMedia {
     dirty: bool,
     client: Option<DisplayServiceClient<Box<dyn ReadWrite>>>,
     drains: Vec<Drain>,
+    audio_tap: AudioTap,
 }
 impl OwnedMedia {
     pub(crate) fn new() -> Self {
         Self { state: State::Cold, session: uuid::Uuid::new_v4(), plans: Vec::new(), confirmed: Vec::new(),
-            pending_start: false, dirty: false, client: None, drains: Vec::new() }
+            pending_start: false, dirty: false, client: None, drains: Vec::new(),
+            audio_tap: Arc::new(Mutex::new(None)) }
+    }
+    pub(crate) fn start_audio_capture(&self) {
+        if let Ok(mut guard) = self.audio_tap.lock() {
+            *guard = Some(Vec::new());
+        }
+    }
+    pub(crate) fn stop_audio_capture(&self) -> Vec<u8> {
+        self.audio_tap.lock().ok().and_then(|mut guard| guard.take()).unwrap_or_default()
     }
     pub(crate) fn uncertain(&self) -> bool { self.state == State::Preparing || self.pending_start || self.dirty }
     fn owned(&self, server: &Server) -> Result<Vec<Connection>, Failure> {
@@ -251,10 +263,10 @@ impl OwnedMedia {
         self.client = Some(DisplayServiceClient::connect_rsd(&mut tunnel.adapter, &mut tunnel.handshake).await.map_err(|_| SERVICE)?);
         let audio = tunnel.adapter.bind_udp(0).await.map_err(|_| SERVICE)?;
         let audio_port = audio.local_port();
-        self.drains.push(Drain::start(audio));
+        self.drains.push(Drain::start(audio, Some(self.audio_tap.clone())));
         let video = tunnel.adapter.bind_udp(0).await.map_err(|_| SERVICE)?;
         let video_port = video.local_port();
-        self.drains.push(Drain::start(video));
+        self.drains.push(Drain::start(video, None));
         let receiver_ip = tunnel.adapter.host_ip();
         let sender_ip = tunnel.adapter.peer_ip();
         self.plans = vec![Plan { kind: Kind::Audio, receiver_ip, receiver_port: audio_port, sender_ip },
@@ -323,6 +335,7 @@ impl OwnedMedia {
         Ok(())
     }
     pub(crate) async fn cleanup(&mut self, tunnel: &mut Tunnel) -> Result<(), Failure> {
+        let _ = self.stop_audio_capture();
         if self.state == State::Cold { return Ok(()); }
         if self.state == State::Done { return if self.dirty || self.pending_start { Err(STOP_UNCONFIRMED) } else { Ok(()) }; }
         let result = self.cleanup_remote(tunnel).await;
@@ -387,7 +400,26 @@ impl ReceiveStats {
         report
     }
 }
-async fn drain(socket: UdpSocketHandle, feedback: watch::Receiver<Option<Connection>>) {
+fn rtp_payload_slice(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 12 || (data[0] >> 6) != 2 { return None; }
+    let csrc_len = ((data[0] & 0x0f) as usize) * 4;
+    let mut offset = 12 + csrc_len;
+    if offset > data.len() { return None; }
+    if (data[0] & 0x10) != 0 {
+        if offset + 4 > data.len() { return None; }
+        let ext_words = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
+        offset = offset.checked_add(4 + ext_words * 4)?;
+        if offset > data.len() { return None; }
+    }
+    let mut end = data.len();
+    if (data[0] & 0x20) != 0 {
+        let pad = *data.last()? as usize;
+        if pad == 0 || pad > end - offset { return None; }
+        end -= pad;
+    }
+    data.get(offset..end)
+}
+async fn drain(socket: UdpSocketHandle, feedback: watch::Receiver<Option<Connection>>, audio_tap: Option<AudioTap>) {
     let mut timer = tokio::time::interval(Duration::from_millis(500));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stats = ReceiveStats::default();
@@ -403,7 +435,23 @@ async fn drain(socket: UdpSocketHandle, feedback: watch::Receiver<Option<Connect
                             if report.ssrc == connection.peer_ssrc { stats.sender_report = Some((report.ntp_middle, Instant::now())); }
                         }
                     } else if let Some(rtp) = RtpPacket::parse(&packet.data) {
-                        if rtp.ssrc == connection.peer_ssrc { stats.packet(rtp.sequence_number); }
+                        if rtp.ssrc == connection.peer_ssrc {
+                            stats.packet(rtp.sequence_number);
+                            if let Some(tap) = &audio_tap {
+                                if let Some(payload) = rtp_payload_slice(&packet.data) {
+                                    if !payload.is_empty() && payload.len() <= u16::MAX as usize {
+                                        if let Ok(mut guard) = tap.lock() {
+                                            if let Some(buf) = guard.as_mut() {
+                                                if buf.len() + 2 + payload.len() <= MAX_AUDIO_CAPTURE {
+                                                    buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+                                                    buf.extend_from_slice(payload);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

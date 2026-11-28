@@ -63,7 +63,7 @@ export function actionFor(name, args) {
       }
     }
     case 'handoff': return { kind: 'runner-handoff', text: text(args.reason, 'reason', 1024) };
-    case 'apps': case 'screen': case 'collect': case 'tap': case 'type': case 'scroll': case 'key': case 'tap_xy':
+    case 'apps': case 'screen': case 'collect': case 'inspect': case 'watch': case 'tap': case 'type': case 'scroll': case 'key': case 'tap_xy':
       if (args.background === true) throw unsupported('iOS 没有后台屏。');
       return runner(name, args);
     default: throw unsupported(`iOS 没有 ${name} 这个工具。`);

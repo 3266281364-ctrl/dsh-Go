@@ -12,7 +12,7 @@ struct IOSPhoneOperationError: Error {
 /// An immutable, completely validated plan shared by consent and execution.
 /// Backend selection is absent from the tool arguments by construction.
 struct IOSPhoneOperation {
-  enum Method: String { case apps, open, screen, collect, tap, tapXY = "tap_xy", type, scroll, key }
+  enum Method: String { case apps, open, screen, collect, inspect, watch, tap, tapXY = "tap_xy", type, scroll, key }
   let method: Method
   let parameters: [String: Any]
 
@@ -32,8 +32,18 @@ struct IOSPhoneOperation {
       allowed = ["app", "background"]
       _ = try requiredString("app", limit: 256); try optionalBool("background")
     case .screen:
-      allowed = ["image", "detail", "background"]
-      try optionalBool("image"); try optionalBool("detail"); try optionalBool("background")
+      allowed = ["image", "detail", "clean", "background"]
+      try optionalBool("image"); try optionalBool("detail"); try optionalBool("clean"); try optionalBool("background")
+    case .inspect:
+      allowed = ["screen", "x", "y", "width", "height"]
+      _ = try requiredString("screen", limit: 96)
+      _ = try integer("x", in: 0...32767); _ = try integer("y", in: 0...32767)
+      _ = try integer("width", in: 16...32767); _ = try integer("height", in: 16...32767)
+    case .watch:
+      allowed = ["duration", "frames", "audio"]
+      if parameters["duration"] != nil { _ = try integer("duration", in: 2...15) }
+      if parameters["frames"] != nil { _ = try integer("frames", in: 2...8) }
+      try optionalBool("audio")
     case .tap:
       allowed = ["screen", "id", "long"]
       _ = try requiredString("screen", limit: 96); _ = try integer("id", in: 1...400); try optionalBool("long")
@@ -83,15 +93,19 @@ struct IOSPhoneOperation {
     }
   }
 
-  var needsTarget: Bool { ![.apps, .open].contains(method) }
-  var requiresObservation: Bool { ![.apps, .open, .screen].contains(method) }
+  var needsTarget: Bool { ![.apps, .open, .inspect].contains(method) }
+  var requiresObservation: Bool { ![.apps, .open, .screen, .watch].contains(method) }
   var wantsImage: Bool { parameters["image"] as? Bool == true }
+  var wantsCleanImage: Bool { parameters["clean"] as? Bool == true }
   var detail: Bool { parameters["detail"] as? Bool == true }
   var screen: String? { (parameters["screen"] ?? parameters["observation"]) as? String }
   var text: String? { parameters["text"] as? String }
   var usesClipboard: Bool { method == .type && text?.utf8.contains(where: { $0 >= 128 }) == true }
   var submits: Bool { parameters["submit"] as? Bool == true }
   var pages: Int { parameters["max_pages"] as? Int ?? 10 }
+  var watchDuration: Int { parameters["duration"] as? Int ?? 8 }
+  var watchFrames: Int { parameters["frames"] as? Int ?? 6 }
+  var watchAudio: Bool { parameters["audio"] as? Bool ?? true }
 
   /// Only the conservative numeric-code heuristic ignores these separators.
   /// The immutable execution text is never normalized or rewritten.
@@ -109,7 +123,9 @@ struct IOSPhoneOperation {
     switch method {
     case .apps: return "读取可启动应用的名称和包名，并发送给本次会话。" + ((parameters["query"] as? String).map { "\n筛选：\(Self.quotedDisplay($0))" } ?? "")
     case .open: return "打开应用：\(Self.quotedDisplay(parameters["app"] as? String ?? ""))。\n可能建立屏幕控制通道并读取打开后的屏幕；系统接受启动不代表应用已到前台。"
-    case .screen: return "建立本次任务的屏幕控制通道（系统可能显示共享提示），读取一张屏幕并在本机识别文字。识别出的文字" + (wantsImage ? "和标号截图" : "") + "将发送给本次会话。"
+    case .screen: return "建立本次任务的屏幕控制通道（系统可能显示共享提示），读取一张屏幕并在本机识别文字。识别出的文字" + (wantsImage ? "和高清截图" : "") + "将发送给本次会话。"
+    case .inspect: return "从当前屏幕 \(Self.quotedDisplay(screen ?? "")) 的原生高清截图裁剪并放大区域 (\(parameters["x"] as? Int ?? 0), \(parameters["y"] as? Int ?? 0), \(parameters["width"] as? Int ?? 0)×\(parameters["height"] as? Int ?? 0)) 进行细看与局部 OCR。"
+    case .watch: return "观看当前屏幕正在播放的视频或动态画面（约 \(watchDuration) 秒、采样 \(watchFrames) 帧" + (watchAudio ? "并同步录制转写系统音频" : "") + "），返回关键帧连环画与字幕时间轴。"
     case .tap: return (parameters["long"] as? Bool == true ? "长按" : "点击") + "屏幕 \(Self.quotedDisplay(screen ?? "")) 的编号 \(parameters["id"] as? Int ?? 0)。" + target
     case .tapXY: return "点击截图 \(Self.quotedDisplay(screen ?? "")) 中的像素坐标 (\(parameters["x"] as? Int ?? 0), \(parameters["y"] as? Int ?? 0))。"
     case .type:

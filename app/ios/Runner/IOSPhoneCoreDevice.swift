@@ -245,7 +245,7 @@ final class IOSPhoneCoreDevice: NSObject {
     guard run.pending == nil, run.nextRequest < UInt64.max else { return .failure(.init(code: "ERR_PHONE_BUSY")) }
     guard let bytes = try? JSONSerialization.data(withJSONObject: values), bytes.count <= 16_384,
       let operation = values["op"] as? String else { return .failure(.init(code: "ERR_PHONE_ARGUMENTS")) }
-    let pending = Request(id: run.nextRequest, mutating: !["screenshot", "apps"].contains(operation))
+    let pending = Request(id: run.nextRequest, mutating: !["screenshot", "apps", "audioStart", "audioStop"].contains(operation))
     run.nextRequest += 1
     run.pending = pending
     let accepted = native.request(run.handle, pending.id, bytes) { [weak self, weak run] handle, id, status, text, data in
