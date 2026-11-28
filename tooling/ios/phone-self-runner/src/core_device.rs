@@ -1029,14 +1029,27 @@ impl Session {
     }
     async fn keystroke(&mut self, usage: u16, shift: bool, command: bool, acted: &AtomicBool) -> Result<(), Failure> {
         let keyboard = self.keyboard.as_mut().ok_or(PROTOCOL)?;
-        let mut pressed = vec![KeyboardUsage::new(usage).map_err(|_| PROTOCOL)?];
-        if shift { pressed.push(KeyboardUsage::new(0xe1).map_err(|_| PROTOCOL)?); }
-        if command { pressed.push(KeyboardUsage::new(0xe3).map_err(|_| PROTOCOL)?); }
+        let key = KeyboardUsage::new(usage).map_err(|_| PROTOCOL)?;
+        let mut modifiers = Vec::new();
+        if shift { modifiers.push(KeyboardUsage::new(0xe1).map_err(|_| PROTOCOL)?); }
+        if command { modifiers.push(KeyboardUsage::new(0xe3).map_err(|_| PROTOCOL)?); }
         acted.store(true, Ordering::Release);
+        if !modifiers.is_empty() {
+            // Establish modifiers in an earlier HID report before pressing the key;
+            // iOS scans bitmap bits low-to-high and ignores Cmd/Shift sent in the same frame.
+            keyboard.client.set_main_keyboard_usages(&mut keyboard.service, modifiers.iter().copied()).await.map_err(|_| SERVICE)?;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let mut pressed = modifiers.clone();
+        pressed.push(key);
         keyboard.client.set_main_keyboard_usages(&mut keyboard.service, pressed).await.map_err(|_| SERVICE)?;
-        tokio::time::sleep(Duration::from_millis(12)).await;
+        tokio::time::sleep(Duration::from_millis(if modifiers.is_empty() { 20 } else { 40 })).await;
+        if !modifiers.is_empty() {
+            keyboard.client.set_main_keyboard_usages(&mut keyboard.service, modifiers).await.map_err(|_| SERVICE)?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         keyboard.client.set_main_keyboard_usages(&mut keyboard.service, []).await.map_err(|_| SERVICE)?;
-        tokio::time::sleep(Duration::from_millis(12)).await;
+        tokio::time::sleep(Duration::from_millis(if command { 40 } else { 20 })).await;
         Ok(())
     }
     async fn remove_keyboard(&mut self) -> Result<(), Failure> {
