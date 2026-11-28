@@ -300,9 +300,12 @@ final class IOSPhoneScreen {
             let count = fpW * fpH
             let luma: [UInt8] = smallRGBA.withUnsafeBytes { raw in
               let b = raw.bindMemory(to: UInt8.self)
-              return (0..<count).map { i in
-                let base = i * 4
-                return UInt8((77 * Int(b[base]) + 150 * Int(b[base + 1]) + 29 * Int(b[base + 2])) >> 8)
+              return (0..<count).map { (i: Int) -> UInt8 in
+                let base: Int = i * 4
+                let red: Int = 77 * Int(b[base])
+                let green: Int = 150 * Int(b[base + 1])
+                let blue: Int = 29 * Int(b[base + 2])
+                return UInt8((red + green + blue) >> 8)
               }
             }
             return VideoFrameSample(elapsedSeconds: elapsedSeconds, image: UncheckedCGImage(value: image),
@@ -412,7 +415,11 @@ final class IOSPhoneScreen {
                   UIImage(cgImage: frame.image.value, scale: 1, orientation: .up).draw(in: rect)
                   let tag = String(format: "#%d %.1fs", i + 1, frame.elapsedSeconds) as NSString
                   let measured = tag.size(withAttributes: badgeAttrs)
-                  let bg = CGRect(x: x + 6, y: y + 6, width: measured.width + 10, height: measured.height + 4)
+                  let bgX: CGFloat = CGFloat(x + 6)
+                  let bgY: CGFloat = CGFloat(y + 6)
+                  let bgW: CGFloat = measured.width + 10
+                  let bgH: CGFloat = measured.height + 4
+                  let bg = CGRect(x: bgX, y: bgY, width: bgW, height: bgH)
                   UIColor(white: 0, alpha: 0.72).setFill()
                   drawing.cgContext.fill(bg)
                   tag.draw(at: CGPoint(x: bg.minX + 5, y: bg.minY + 2), withAttributes: badgeAttrs)
