@@ -800,7 +800,7 @@ struct Session {
     keyboard_unknown: bool,
     touch: Option<TouchLease>,
     home: Option<IndigoHidClient<Box<dyn ReadWrite>>>,
-    orientation_client: Option<SpringBoardServicesClient<Box<dyn ReadWrite>>>,
+    orientation_client: Option<SpringBoardServicesClient>,
     last_orientation: Option<(u8, Instant)>,
     screen_client: Option<ScreenCaptureServiceClient<Box<dyn ReadWrite>>>,
     hid_client: Option<UniversalHidServiceClient<Box<dyn ReadWrite>>>,
