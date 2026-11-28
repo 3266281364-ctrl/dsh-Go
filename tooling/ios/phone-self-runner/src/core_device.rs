@@ -877,8 +877,15 @@ impl Session {
         Ok(client)
     }
     async fn apps(&mut self) -> Result<Payload, Failure> {
+        let supports_stream = self.tunnel.handshake.services.get(APPS)
+            .and_then(|service| service.features.as_ref())
+            .is_some_and(|features| features.iter().any(|f| f == "com.apple.coredevice.feature.streamapplist"));
         let mut client = AppServiceClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
-        let apps = client.list_apps(false, true, false, false, true).await.map_err(|_| SERVICE)?;
+        let apps = if supports_stream {
+            client.list_apps_streamed(false, true, false, false, true, 4096).await.map_err(|_| SERVICE)?
+        } else {
+            client.list_apps(false, true, false, false, true).await.map_err(|_| SERVICE)?
+        };
         let bytes = application_catalog(apps.into_iter().map(|app| (app.name, app.bundle_identifier)))?;
         Ok(Payload::read("apps", "application/json", bytes))
     }

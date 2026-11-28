@@ -400,7 +400,7 @@ async fn connect_tunnel_reporting(
     let rsd_port = tunnel.info.server_rsd_port;
     let mtu = tunnel.info.mtu as usize;
     let mut adapter = Adapter::new(Box::new(tunnel.into_inner()), client, server);
-    adapter.set_mss(mtu.saturating_sub(60));
+    adapter.set_mss(mtu.min(8192).saturating_sub(60));
     let mut adapter = adapter.to_async_handle();
     let stream = adapter.connect(rsd_port).await.map_err(|_| TUNNEL)?;
     let handshake = RsdHandshake::new(stream).await.map_err(|_| TUNNEL)?;

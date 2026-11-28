@@ -1,5 +1,756 @@
+diff --git a/idevice/Cargo.toml b/idevice/Cargo.toml
+index 8389c9b..3094259 100644
+--- a/idevice/Cargo.toml
++++ b/idevice/Cargo.toml
+@@ -163,6 +163,7 @@ installation_proxy = [
+ installcoordination_proxy = ["xpc"]
+ xctest = [
+   "dvt",
++  "device_info",
+   "installation_proxy",
+   "afc",
+   "dep:uuid",
+diff --git a/idevice/src/http.rs b/idevice/src/http.rs
+index 15a8516..1fd0659 100644
+--- a/idevice/src/http.rs
++++ b/idevice/src/http.rs
+@@ -14,6 +14,8 @@ use crate::{IdeviceError, ReadWrite};
+ 
+ /// Maximum number of redirects to follow before giving up
+ const MAX_REDIRECTS: usize = 10;
++/// Header budget for the bounded one-shot path (including the final CRLF).
++const MAX_BOUNDED_HEAD: usize = 16 * 1024;
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum Method {
+@@ -77,7 +79,7 @@ impl HttpRequest {
+         let mut body = self.body;
+ 
+         for _ in 0..=MAX_REDIRECTS {
+-            let resp = send_once(method, &url, &headers, &body).await?;
++            let resp = send_once(method, &url, &headers, &body, None).await?;
+             match resp.status {
+                 301 | 302 | 303 | 307 | 308 => {
+                     let Some(location) = resp.header("location") else {
+@@ -103,6 +105,32 @@ impl HttpRequest {
+             "too many redirects (>{MAX_REDIRECTS})"
+         )))
+     }
++
++    /// Sends exactly once with a cap on all received HTTP bytes (headers,
++    /// framing, trailers and body) and one deadline covering DNS, connection,
++    /// TLS, request write and response read. Does not follow redirects, so a
++    /// sensitive POST cannot move to another authority or downgrade to HTTP.
++    pub async fn send_bounded(
++        self,
++        maximum_response: usize,
++        deadline: std::time::Duration,
++    ) -> Result<HttpResponse, IdeviceError> {
++        if maximum_response == 0 || deadline.is_zero() {
++            return Err(IdeviceError::Http("invalid HTTP response budget".into()));
++        }
++        response_deadline(
++            deadline,
++            send_once(self.method, &self.url, &self.headers, &self.body, Some(maximum_response)),
++        ).await
++    }
++}
++
++async fn response_deadline<T>(
++    deadline: std::time::Duration,
++    operation: impl std::future::Future<Output = Result<T, IdeviceError>>,
++) -> Result<T, IdeviceError> {
++    tokio::time::timeout(deadline, operation).await
++        .map_err(|_| IdeviceError::Http("HTTP request deadline exceeded".into()))?
+ }
+ 
+ pub async fn get(url: impl Into<String>) -> Result<HttpResponse, IdeviceError> {
+@@ -234,6 +262,7 @@ async fn send_once(
+     url: &str,
+     headers: &[(String, String)],
+     body: &[u8],
++    maximum_response: Option<usize>,
+ ) -> Result<HttpResponse, IdeviceError> {
+     let parsed = parse_url(url)?;
+     debug!("{} {} ({} body bytes)", method.as_str(), url, body.len());
+@@ -270,7 +299,7 @@ async fn send_once(
+     stream.write_all(&req).await?;
+     stream.flush().await?;
+ 
+-    read_response(&mut stream).await
++    read_response(&mut stream, maximum_response).await
+ }
+ 
+ fn push_header(buf: &mut Vec<u8>, name: &str, value: &str) {
+@@ -280,15 +309,24 @@ fn push_header(buf: &mut Vec<u8>, name: &str, value: &str) {
+     buf.extend_from_slice(b"\r\n");
+ }
+ 
+-async fn read_response(stream: &mut Box<dyn ReadWrite>) -> Result<HttpResponse, IdeviceError> {
++async fn read_response(
++    stream: &mut Box<dyn ReadWrite>,
++    maximum: Option<usize>,
++) -> Result<HttpResponse, IdeviceError> {
+     let mut buf = Vec::new();
+ 
+     // Read until the end of the header block.
+     let head_end = loop {
+         if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
++            if maximum.is_some() && pos + 4 > MAX_BOUNDED_HEAD {
++                return Err(IdeviceError::Http("HTTP response headers exceed limit".into()));
++            }
+             break pos;
+         }
+-        if !read_more(stream, &mut buf).await? {
++        if maximum.is_some() && buf.len() >= MAX_BOUNDED_HEAD {
++            return Err(IdeviceError::Http("HTTP response headers exceed limit".into()));
++        }
++        if !read_more(stream, &mut buf, maximum).await? {
+             return Err(IdeviceError::Http(
+                 "connection closed before HTTP headers were complete".into(),
+             ));
+@@ -302,27 +340,53 @@ async fn read_response(stream: &mut Box<dyn ReadWrite>) -> Result<HttpResponse,
+         .iter()
+         .find(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+         .is_some_and(|(_, v)| v.to_ascii_lowercase().contains("chunked"));
+-    let content_length = headers
++    let content_length_header = headers
+         .iter()
+-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+-        .and_then(|(_, v)| v.trim().parse::<usize>().ok());
++        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"));
++    let content_length = if maximum.is_some() {
++        if headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case("content-length")).count() > 1
++            || headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding")).count() > 1
++            || (chunked && content_length_header.is_some()) {
++            return Err(IdeviceError::Http("ambiguous HTTP response framing".into()));
++        }
++        if headers.iter().any(|(key, value)| key.eq_ignore_ascii_case("transfer-encoding")
++            && !value.eq_ignore_ascii_case("chunked")) {
++            return Err(IdeviceError::Http("unsupported HTTP transfer encoding".into()));
++        }
++        match content_length_header {
++            Some((_, value)) if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) =>
++                Some(value.parse::<usize>().map_err(|_| IdeviceError::Http("HTTP content length exceeds limit".into()))?),
++            Some(_) => return Err(IdeviceError::Http("invalid HTTP content length".into())),
++            None => None,
++        }
++    } else {
++        content_length_header.and_then(|(_, value)| value.trim().parse::<usize>().ok())
++    };
+ 
+     let body = if chunked {
+         // Connection: close means the peer closes after the final chunk, so read
+         // to end-of-stream and decode the complete chunked body.
+-        while read_more(stream, &mut buf).await? {}
++        while read_more(stream, &mut buf, maximum).await? {}
+         decode_chunked(&buf[body_start..])?
+     } else if let Some(len) = content_length {
+-        while buf.len() < body_start + len {
+-            if !read_more(stream, &mut buf).await? {
++        let expected_end = body_start.checked_add(len)
++            .ok_or_else(|| IdeviceError::Http("HTTP content length exceeds limit".into()))?;
++        if maximum.is_some_and(|maximum| expected_end > maximum) {
++            return Err(IdeviceError::Http("HTTP response exceeds limit".into()));
++        }
++        while buf.len() < expected_end {
++            if !read_more(stream, &mut buf, maximum).await? {
++                if maximum.is_some() {
++                    return Err(IdeviceError::Http("truncated HTTP response body".into()));
++                }
+                 break; // truncated; return what we have
+             }
+         }
+-        let end = (body_start + len).min(buf.len());
++        let end = expected_end.min(buf.len());
+         buf[body_start..end].to_vec()
+     } else {
+         // No framing info: read until the peer closes.
+-        while read_more(stream, &mut buf).await? {}
++        while read_more(stream, &mut buf, maximum).await? {}
+         buf[body_start..].to_vec()
+     };
+ 
+@@ -337,12 +401,19 @@ async fn read_response(stream: &mut Box<dyn ReadWrite>) -> Result<HttpResponse,
+ async fn read_more(
+     stream: &mut Box<dyn ReadWrite>,
+     buf: &mut Vec<u8>,
++    maximum: Option<usize>,
+ ) -> Result<bool, IdeviceError> {
+     let mut tmp = [0u8; 16384];
+-    let n = stream.read(&mut tmp).await?;
++    let remaining = maximum.map(|maximum| maximum.saturating_sub(buf.len()));
++    // A one-byte EOF probe is allowed at the limit; it is never appended.
++    let wanted = remaining.map_or(tmp.len(), |left| left.saturating_add(1).min(tmp.len()));
++    let n = stream.read(&mut tmp[..wanted]).await?;
+     if n == 0 {
+         return Ok(false);
+     }
++    if remaining.is_some_and(|left| n > left) {
++        return Err(IdeviceError::Http("HTTP response exceeds limit".into()));
++    }
+     buf.extend_from_slice(&tmp[..n]);
+     Ok(true)
+ }
+@@ -392,17 +463,21 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, IdeviceError> {
+         let size = usize::from_str_radix(size_hex, 16).map_err(|_| err())?;
+         data = &data[line_end + 2..];
+         if size == 0 {
+-            break; // last chunk; ignore any trailers
++            // The terminal chunk still needs its empty line (or a complete
++            // trailer block); a truncated zero-size line is not a full body.
++            if data == b"\r\n" || data.ends_with(b"\r\n\r\n") { break; }
++            return Err(err());
+         }
+-        if data.len() < size + 2 {
++        let end = size.checked_add(2).ok_or_else(err)?;
++        if data.len() < end {
+             return Err(err());
+         }
+         out.extend_from_slice(&data[..size]);
+         // Each chunk's data is followed by a CRLF.
+-        if &data[size..size + 2] != b"\r\n" {
++        if &data[size..end] != b"\r\n" {
+             return Err(err());
+         }
+-        data = &data[size + 2..];
++        data = &data[end..];
+     }
+     Ok(out)
+ }
+@@ -534,3 +609,110 @@ mod tests {
+         assert_eq!(decode_chunked(body).unwrap(), b"abc");
+     }
+ }
++
++
++#[cfg(test)]
++mod dsh_tss_bounds_tests {
++    use super::*;
++    use std::time::Duration;
++
++    async fn response(bytes: &[u8], maximum: usize) -> Result<HttpResponse, IdeviceError> {
++        // Memory-only transport: there is no socket, DNS, server or TSS request.
++        let (mut writer, reader) = tokio::io::duplex(bytes.len() + 1);
++        writer.write_all(bytes).await.unwrap();
++        drop(writer);
++        let mut stream: Box<dyn ReadWrite> = Box::new(reader);
++        read_response(&mut stream, Some(maximum)).await
++    }
++
++    #[tokio::test]
++    async fn exact_wire_limit_and_one_byte_over() {
++        let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
++        assert_eq!(response(wire, wire.len()).await.unwrap().body, b"hello");
++        assert!(response(wire, wire.len() - 1).await.is_err());
++    }
++
++    #[tokio::test]
++    async fn declared_length_overflow_and_truncation_are_errors() {
++        for wire in [
++            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", usize::MAX),
++            "HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n".into(),
++            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhey".into(),
++        ] {
++            assert!(response(wire.as_bytes(), 1024 * 1024).await.is_err());
++        }
++    }
++
++    #[tokio::test]
++    async fn eof_body_is_bounded_including_headers() {
++        let wire = b"HTTP/1.1 200 OK\r\n\r\nhello";
++        assert_eq!(response(wire, wire.len()).await.unwrap().body, b"hello");
++        assert!(response(wire, wire.len() - 1).await.is_err());
++    }
++
++    #[tokio::test]
++    async fn chunked_total_includes_framing_and_requires_terminal() {
++        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n";
++        assert_eq!(response(wire, wire.len()).await.unwrap().body, b"hello");
++        assert!(response(wire, wire.len() - 1).await.is_err());
++        assert!(response(&wire[..wire.len() - 2], wire.len()).await.is_err());
++        let overflow = format!("{:x}\r\n", usize::MAX);
++        assert!(decode_chunked(overflow.as_bytes()).is_err());
++    }
++
++    #[tokio::test]
++    async fn headers_have_a_separate_small_limit() {
++        let wire = format!("HTTP/1.1 200 OK\r\nX-Large: {}\r\nContent-Length: 0\r\n\r\n", "a".repeat(MAX_BOUNDED_HEAD));
++        let error = response(wire.as_bytes(), 1024 * 1024).await.unwrap_err();
++        assert!(error.to_string().contains("headers exceed limit"));
++    }
++
++    #[tokio::test]
++    async fn ambiguous_or_invalid_framing_is_rejected() {
++        for headers in [
++            "Content-Length: 0\r\nContent-Length: 0",
++            "Transfer-Encoding: chunked\r\nContent-Length: 0",
++            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
++            "Transfer-Encoding: gzip, chunked",
++            "Content-Length: -1",
++            "Content-Length: invalid",
++        ] {
++            let wire = format!("HTTP/1.1 200 OK\r\n{headers}\r\n\r\n0\r\n\r\n");
++            assert!(response(wire.as_bytes(), 1024).await.is_err(), "{headers}");
++        }
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn whole_operation_uses_one_deadline() {
++        let started = tokio::time::Instant::now();
++        let result: Result<(), IdeviceError> = response_deadline(Duration::from_secs(30), async {
++            // Independent phases cannot each restart the 30-second budget.
++            tokio::time::sleep(Duration::from_secs(20)).await;
++            tokio::time::sleep(Duration::from_secs(20)).await;
++            Ok(())
++        }).await;
++        assert!(result.unwrap_err().to_string().contains("deadline exceeded"));
++        assert_eq!(started.elapsed(), Duration::from_secs(30));
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn stalled_read_timeout_drops_the_owned_stream() {
++        let (mut peer, reader) = tokio::io::duplex(16);
++        let result = response_deadline(Duration::from_secs(30), async move {
++            let mut stream: Box<dyn ReadWrite> = Box::new(reader);
++            read_response(&mut stream, Some(1024)).await
++        }).await;
++        assert!(result.unwrap_err().to_string().contains("deadline exceeded"));
++        // The timeout cancels the operation by dropping its stream owner.
++        assert!(peer.write_all(b"x").await.is_err());
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn operation_within_deadline_succeeds() {
++        let result = response_deadline(Duration::from_secs(30), async {
++            tokio::time::sleep(Duration::from_secs(29)).await;
++            response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 128).await
++        }).await.unwrap();
++        assert_eq!(result.body, b"ok");
++    }
++}
+diff --git a/idevice/src/remote_pairing/rp_pairing_file.rs b/idevice/src/remote_pairing/rp_pairing_file.rs
+index 1ac87c4..7348b98 100644
+--- a/idevice/src/remote_pairing/rp_pairing_file.rs
++++ b/idevice/src/remote_pairing/rp_pairing_file.rs
+@@ -89,7 +89,7 @@ impl RpPairingFile {
+     /// Parse from plist bytes (XML or binary).
+     pub fn from_bytes(bytes: &[u8]) -> Result<Self, IdeviceError> {
+         let mut p: Dictionary = plist::from_bytes(bytes)?;
+-        debug!("Read dictionary for rppairingfile: {p:#?}");
++        debug!("Loaded remote pairing record");
+ 
+         let public_key = match p
+             .remove("public_key")
+diff --git a/idevice/src/services/core_device/app_service.rs b/idevice/src/services/core_device/app_service.rs
+index 8b0f197..0f127b9 100644
+--- a/idevice/src/services/core_device/app_service.rs
++++ b/idevice/src/services/core_device/app_service.rs
+@@ -219,6 +219,34 @@ impl<R: ReadWrite> AppServiceClient<R> {
+             })
+     }
+ 
++    /// Collects streamed applications through CoreDevice's `streamapplist` side channel
++    /// (required on iOS 27+ where `list_apps` may never return).
++    pub async fn list_apps_streamed(
++        &mut self,
++        app_clips: bool,
++        removable_apps: bool,
++        hidden_apps: bool,
++        internal_apps: bool,
++        default_apps: bool,
++        max_entries: usize,
++    ) -> Result<Vec<AppListEntry>, IdeviceError> {
++        let mut entries = Vec::new();
++        let mut stream = std::pin::pin!(self.stream_apps(
++            app_clips,
++            removable_apps,
++            hidden_apps,
++            internal_apps,
++            default_apps,
++        ));
++        while let Some(item) = stream.next().await {
++            if entries.len() >= max_entries {
++                break;
++            }
++            entries.push(item?);
++        }
++        Ok(entries)
++    }
++
+     /// Launches an application by a bundle ID.
+     ///
+     /// # Notes
+diff --git a/idevice/src/services/core_device_proxy.rs b/idevice/src/services/core_device_proxy.rs
+index d2c5a59..174fafb 100644
+--- a/idevice/src/services/core_device_proxy.rs
++++ b/idevice/src/services/core_device_proxy.rs
+@@ -88,7 +88,7 @@ impl CoreDeviceProxy {
+         let mtu = self.tunnel.info.mtu as usize;
+         let stream: Box<dyn crate::ReadWrite> = self.tunnel.into_inner();
+         let mut adapter = crate::tcp::adapter::Adapter::new(Box::new(stream), our_ip, their_ip);
+-        adapter.set_mss(mtu.saturating_sub(60));
++        adapter.set_mss(mtu.min(8192).saturating_sub(60));
+         Ok(adapter)
+     }
+ }
+diff --git a/idevice/src/services/dvt/device_info.rs b/idevice/src/services/dvt/device_info.rs
+index de903bf..15930be 100644
+--- a/idevice/src/services/dvt/device_info.rs
++++ b/idevice/src/services/dvt/device_info.rs
+@@ -108,17 +108,15 @@ impl<'a, R: ReadWrite> DeviceInfoClient<'a, R> {
+ 
+     /// Returns whether the given PID is currently running
+     pub async fn is_running_pid(&mut self, pid: u32) -> Result<bool, IdeviceError> {
+-        self.channel
+-            .call_method(
+-                Some(Value::String("isRunningPid:".into())),
+-                Some(vec![AuxValue::archived_value(Value::Integer(
+-                    (pid as i64).into(),
+-                ))]),
+-                true,
+-            )
+-            .await?;
+-        let data = self.read_reply().await?;
+-        Ok(data.as_boolean().unwrap_or(false))
++        let reply = self.channel.call_method_with_reply(
++            Some(Value::String("isRunningPid:".into())),
++            Some(vec![AuxValue::archived_value(Value::Integer((pid as i64).into()))]),
++        ).await?;
++        let data = reply.data.ok_or_else(|| IdeviceError::UnexpectedResponse("isRunningPid missing data".into()))?;
++        data.as_boolean().ok_or_else(|| {
++            let kind = match data { Value::Integer(_) => "integer", Value::Dictionary(_) => "dictionary", Value::Array(_) => "array", Value::String(_) => "string", _ => "other" };
++            IdeviceError::UnexpectedResponse(format!("isRunningPid returned {kind}"))
++        })
+     }
+ 
+     /// Returns hardware information about the device
+diff --git a/idevice/src/services/dvt/process_control.rs b/idevice/src/services/dvt/process_control.rs
+index b910e17..2854349 100644
+--- a/idevice/src/services/dvt/process_control.rs
++++ b/idevice/src/services/dvt/process_control.rs
+@@ -295,6 +295,19 @@ impl<'a, R: ReadWrite> ProcessControlClient<'a, R> {
+         Ok(())
+     }
+ 
++    /// Send SIGKILL and wait for the matching DTX reply before closing anything.
++    /// The caller still must independently confirm this exact PID has exited.
++    pub(crate) async fn kill_app_roundtrip(&mut self, pid: u64) -> Result<(), IdeviceError> {
++        self.channel.call_method_with_reply(
++            Some(Value::String("sendSignal:toPid:".into())),
++            Some(vec![
++                AuxValue::archived_value(Value::Integer(9.into())),
++                AuxValue::archived_value(Value::Integer((pid as i64).into())),
++            ]),
++        ).await?;
++        Ok(())
++    }
++
+     /// Disables memory limits for a process
+     ///
+     /// # Arguments
+diff --git a/idevice/src/services/dvt/xctest/listener.rs b/idevice/src/services/dvt/xctest/listener.rs
+index b4868c1..168678c 100644
+--- a/idevice/src/services/dvt/xctest/listener.rs
++++ b/idevice/src/services/dvt/xctest/listener.rs
+@@ -37,6 +37,9 @@ pub struct XCTestCaseResult {
+ /// The default implementation is a no-op for every method.
+ #[allow(async_fn_in_trait)]
+ pub trait XCUITestListener: Send {
++    /// Local RSD bootstrap progress; contains only static phase identifiers.
++    fn bootstrap_stage(&mut self, _stage: &'static str) {}
++
+     // --- test plan ----------------------------------------------------------
+ 
+     /// Invoked when the runner begins executing the test plan.
+diff --git a/idevice/src/services/dvt/xctest/mod.rs b/idevice/src/services/dvt/xctest/mod.rs
+index 3705645..6394e2a 100644
+--- a/idevice/src/services/dvt/xctest/mod.rs
++++ b/idevice/src/services/dvt/xctest/mod.rs
+@@ -1100,8 +1100,28 @@ pub(super) async fn start_executing_test_plan<R: ReadWrite + 'static>(
+ 
+ fn decode_aux_archive(aux: &AuxValue) -> Result<Value, IdeviceError> {
+     match aux {
+-        AuxValue::Array(bytes) => ns_keyed_archive::decode::from_bytes(bytes)
+-            .map_err(|_| IdeviceError::UnexpectedResponse("unexpected response".into())),
++        AuxValue::Array(bytes) => {
++            let failure = || IdeviceError::UnexpectedResponse("Invalid XCTest archive".into());
++            let mut value = ns_keyed_archive::decode::from_bytes(bytes).map_err(|_| failure())?;
++            // The decoder resolves Foundation collections, but leaves fields of custom
++            // XCTest classes as archive UIDs. Decode each field through the same pool.
++            // In particular XCTTestIdentifier.c and XCActivityRecord.title are UIDs.
++            if let Value::Dictionary(fields) = &mut value {
++                let archive = Value::from_reader(std::io::Cursor::new(bytes)).map_err(|_| failure())?;
++                for (name, field) in fields.iter_mut() {
++                    if name == "$class" || !matches!(field, Value::Uid(_)) { continue; }
++                    let mut referenced = archive.clone();
++                    let top = referenced.as_dictionary_mut()
++                        .and_then(|d| d.get_mut("$top"))
++                        .and_then(Value::as_dictionary_mut).ok_or_else(failure)?;
++                    top.insert("root".into(), field.clone());
++                    let mut encoded = Vec::new();
++                    referenced.to_writer_binary(&mut encoded).map_err(|_| failure())?;
++                    *field = ns_keyed_archive::decode::from_bytes(&encoded).map_err(|_| failure())?;
++                }
++            }
++            Ok(value)
++        },
+         _ => Err(IdeviceError::UnexpectedResponse(
+             "unexpected response".into(),
+         )),
+@@ -1959,6 +1979,139 @@ impl std::fmt::Debug for XCUITestService {
+     }
+ }
+ 
++/// DSH pre-launch boundary: cancellation is safe before a launch RPC is sent.
++pub async fn run_rsd_prelaunch<T>(
++    cancel: &mut tokio::sync::watch::Receiver<bool>,
++    limit: std::time::Duration,
++    work: impl std::future::Future<Output = Result<T, IdeviceError>>,
++) -> Result<Option<T>, IdeviceError> {
++    tokio::select! {
++        biased;
++        _ = async { if !*cancel.borrow() { let _ = cancel.changed().await; } } => Ok(None),
++        result = tokio::time::timeout(limit, work) =>
++            result.map_err(|_| IdeviceError::TestRunnerTimeout)?.map(Some),
++    }
++}
++
++/// DSH launch boundary: never infer that cancellation undid a submitted launch.
++pub async fn run_rsd_launch(
++    limit: std::time::Duration,
++    work: impl std::future::Future<Output = Result<u64, IdeviceError>>,
++) -> Result<u64, IdeviceError> {
++    let pid = tokio::time::timeout(limit, work).await
++        .map_err(|_| IdeviceError::UnexpectedResponse("DSH_RUNNER_EXIT_UNCONFIRMED".into()))?
++        .map_err(|_| IdeviceError::UnexpectedResponse("DSH_RUNNER_EXIT_UNCONFIRMED".into()))?;
++    if pid == 0 || pid > u32::MAX as u64 {
++        return Err(IdeviceError::UnexpectedResponse("DSH_RUNNER_EXIT_UNCONFIRMED".into()));
++    }
++    Ok(pid)
++}
++
++/// Run an already authenticated RPPairing/RSD tunnel without a USB/lockdown host.
++/// DSH addition: keep the original session helpers and launch only the requested
++/// signed runner. Cancellation kills only the PID returned by this launch.
++pub async fn run_rsd<L: XCUITestListener>(
++    mut handle: crate::tcp::handle::AdapterHandle,
++    handshake: RsdHandshake,
++    cfg: TestConfig,
++    ios_major_version: u8,
++    listener: &mut L,
++    mut cancel: tokio::sync::watch::Receiver<bool>,
++) -> Result<(), IdeviceError> {
++    if ios_major_version < 17 {
++        return Err(IdeviceError::ServiceNotFound);
++    }
++    let connections = async {
++        listener.bootstrap_stage("CONNECT_DVT");
++        let dvt = rsd_connect(&mut handle, &handshake, "com.apple.instruments.dtservicehub", "dsh-dvt", true).await?;
++        listener.bootstrap_stage("CONNECT_CONTROL");
++        let ctrl = rsd_connect(&mut handle, &handshake, TESTMANAGERD_RSD_SERVICE, "dsh-ctrl", false).await?;
++        listener.bootstrap_stage("CONNECT_MAIN");
++        let main = rsd_connect(&mut handle, &handshake, TESTMANAGERD_RSD_SERVICE, "dsh-main", false).await?;
++        Ok::<_, IdeviceError>(TestManagerConnections { ctrl, main, dvt, rsd_handles: vec![handle] })
++    };
++    let Some(mut conns) = run_rsd_prelaunch(&mut cancel, std::time::Duration::from_secs(90), connections).await?
++        else { return Ok(()); };
++    let session_id = uuid::Uuid::new_v4();
++    let xctest_path = format!("/tmp/{}.xctestconfiguration", session_id.to_string().to_uppercase());
++    let xctest_config = cfg.build_xctest_configuration(session_id, ios_major_version)?;
++    let initialize = async {
++        listener.bootstrap_stage("OPEN_CONTROL_PROXY");
++        let mut ctrl = TestManagerProxy::open(&mut conns.ctrl, ios_major_version).await?;
++        listener.bootstrap_stage("OPEN_MAIN_PROXY");
++        let mut main = TestManagerProxy::open(&mut conns.main, ios_major_version).await?;
++        listener.bootstrap_stage("INITIALIZE_SESSIONS");
++        initialize_testmanager_sessions(&mut ctrl, &mut main, &xctest_config).await?;
++        listener.bootstrap_stage("REGISTER_DRIVER");
++        register_early_driver_channel_handler(&mut conns.main, &xctest_config).await;
++        listener.bootstrap_stage("INITIALIZE_DAEMONS");
++        initialize_testmanager_daemon_sessions(&mut ctrl, &mut main, ios_major_version,
++                                              &session_id, &xctest_config).await?;
++        Ok::<_, IdeviceError>((ctrl, main))
++    };
++    let Some((mut ctrl_proxy, mut main_proxy)) = run_rsd_prelaunch(&mut cancel,
++        std::time::Duration::from_secs(90), initialize).await? else { return Ok(()); };
++    listener.bootstrap_stage("OPEN_PROCESS_CONTROL");
++    let Some(mut process_control) = run_rsd_prelaunch(&mut cancel,
++        std::time::Duration::from_secs(10), XCTestProcessControlChannel::open(&mut conns.dvt)).await?
++        else { return Ok(()); };
++    if *cancel.borrow() { return Ok(()); }
++    let (launch_args, launch_env, launch_options) = build_launch_env(
++        ios_major_version, &session_id, &cfg.runner_app_path, &cfg.runner_app_container,
++        cfg.config_name(), &xctest_path, cfg.runner_env.as_ref(), cfg.runner_args.as_deref());
++    // Once launch is sent, retain the owner until it yields a PID or an error.
++    // Do not cancel a partially sent launch then let a new owner race its cleanup.
++    listener.bootstrap_stage("LAUNCH_RUNNER");
++    let pid = run_rsd_launch(std::time::Duration::from_secs(30),
++        process_control.launch_suspended_process(&cfg.runner_bundle_id, launch_args,
++                                                launch_env, launch_options)).await?;
++    listener.bootstrap_stage("RUNNER_LAUNCHED");
++    let execution = async {
++        listener.bootstrap_stage("AUTHORIZE_RUNNER");
++        ctrl_proxy.authorize_test(ios_major_version, pid).await?;
++        listener.bootstrap_stage("START_TEST_PLAN");
++        let driver = start_test_plan_session(&mut conns.main, &mut main_proxy).await?;
++        listener.bootstrap_stage("DISPATCH_TEST_PLAN");
++        run_dispatch_loop_until_done_or_disconnect(&mut conns.main, driver, &xctest_config,
++                                                   listener, None).await
++    };
++    let result = tokio::select! {
++        biased;
++        _ = async { if !*cancel.borrow() { let _ = cancel.changed().await; } } => Ok(()),
++        result = execution => result,
++    };
++    // The single native owner is not released until this cleanup and the tunnel
++    // have completed. Never look up a bundle PID: it could belong to a newer run.
++    listener.bootstrap_stage("STOP_RUNNER");
++    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
++    let _ = tokio::time::timeout_at(deadline, process_control.service.kill_app_roundtrip(pid)).await;
++    listener.bootstrap_stage("KILL_REQUESTED");
++    drop(process_control);
++    let cleanup = async {
++        let pid = u32::try_from(pid).map_err(|_| IdeviceError::TestRunnerTimeout)?;
++        let mut info = crate::services::dvt::device_info::DeviceInfoClient::new(&mut conns.dvt).await?;
++        listener.bootstrap_stage("PROCESS_STATUS_OPEN");
++        while info.is_running_pid(pid).await? {
++            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
++        }
++        Ok::<_, IdeviceError>(())
++    };
++    match tokio::time::timeout_at(deadline, cleanup).await {
++        Ok(Ok(())) => { listener.bootstrap_stage("PROCESS_EXIT_CONFIRMED"); result },
++        Ok(Err(error)) => {
++            let detail = format!("{error:?}");
++            let variant = detail.split(['(', '{']).next().unwrap_or("unknown");
++            let _ = listener.log_debug_message(&format!("PROCESS_STATUS_ERROR {variant}")).await;
++            if let IdeviceError::UnexpectedResponse(message) = &error {
++                if message.starts_with("isRunningPid") { let _ = listener.log_debug_message(message).await; }
++            }
++            listener.bootstrap_stage("PROCESS_STATUS_FAILED");
++            Err(IdeviceError::UnexpectedResponse("DSH_RUNNER_EXIT_UNCONFIRMED".into()))
++        },
++        _ => { listener.bootstrap_stage("PROCESS_STATUS_TIMEOUT"); Err(IdeviceError::UnexpectedResponse("DSH_RUNNER_EXIT_UNCONFIRMED".into())) },
++    }
++}
++
+ impl XCUITestService {
+     /// Creates a new `XCUITestService` backed by the given provider.
+     pub fn new(provider: Arc<dyn IdeviceProvider>) -> Self {
+@@ -2208,3 +2361,44 @@ mod tests {
+         assert!(wda_port_overrides_from_runner_environment(Some(&runner_env)).is_err());
+     }
+ }
++
++#[cfg(test)]
++mod archive_reference_tests {
++    use super::*;
++
++    fn archive(objects: Vec<Value>) -> AuxValue {
++        let mut top = plist::Dictionary::new();
++        top.insert("root".into(), Value::Uid(plist::Uid::new(1)));
++        let mut root = plist::Dictionary::new();
++        root.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
++        root.insert("$version".into(), Value::Integer(100000.into()));
++        root.insert("$top".into(), Value::Dictionary(top));
++        root.insert("$objects".into(), Value::Array(objects));
++        let mut bytes = Vec::new();
++        Value::Dictionary(root).to_writer_binary(&mut bytes).unwrap();
++        AuxValue::Array(bytes)
++    }
++
++    #[test]
++    fn resolves_custom_xctest_object_fields() {
++        let mut activity = plist::Dictionary::new();
++        activity.insert("title".into(), Value::Uid(plist::Uid::new(2)));
++        activity.insert("$class".into(), Value::Uid(plist::Uid::new(3)));
++        let mut class = plist::Dictionary::new();
++        class.insert("$classname".into(), Value::String("XCActivityRecord".into()));
++        let value = decode_aux_archive(&archive(vec![Value::String("$null".into()),
++            Value::Dictionary(activity), Value::String("ready-example".into()),
++            Value::Dictionary(class)])).unwrap();
++        assert_eq!(XCActivityRecord::from_plist(&value).unwrap().title, "ready-example");
++
++        let mut identifier = plist::Dictionary::new();
++        identifier.insert("c".into(), Value::Uid(plist::Uid::new(2)));
++        let value = decode_aux_archive(&archive(vec![Value::String("$null".into()),
++            Value::Dictionary(identifier), Value::Array(vec![Value::Uid(plist::Uid::new(3)),
++                Value::Uid(plist::Uid::new(4))]), Value::String("PhoneRunnerUITests".into()),
++            Value::String("testServe".into())])).unwrap();
++        let id = XCTTestIdentifier::from_plist(&value).unwrap();
++        assert_eq!(id.test_class(), "PhoneRunnerUITests");
++        assert_eq!(id.test_method(), Some("testServe"));
++    }
++}
+diff --git a/idevice/src/services/rsd.rs b/idevice/src/services/rsd.rs
+index a9ed724..ae280b4 100644
+--- a/idevice/src/services/rsd.rs
++++ b/idevice/src/services/rsd.rs
+@@ -33,9 +33,18 @@ pub struct RsdHandshake {
+ 
+ impl RsdHandshake {
+     pub async fn new(socket: impl ReadWrite) -> Result<Self, IdeviceError> {
++        Self::new_with_uuid(socket, crate::xpc::default_handshake_uuid()).await
++    }
++
++    pub async fn new_with_uuid(
++        socket: impl ReadWrite,
++        host_uuid: uuid::Uuid,
++    ) -> Result<Self, IdeviceError> {
+         let mut xpc_client = RemoteXpcClient::new(socket).await?;
+         xpc_client.do_handshake().await?;
+-        xpc_client.send_device_handshake().await?;
++        xpc_client
++            .send_device_handshake_with_uuid(host_uuid)
++            .await?;
+         let data = xpc_client.recv_root().await?;
+ 
+         let services_dict = match data
+diff --git a/idevice/src/tss.rs b/idevice/src/tss.rs
+index 163b2dd..e1f396a 100644
+--- a/idevice/src/tss.rs
++++ b/idevice/src/tss.rs
+@@ -14,7 +14,10 @@ use crate::IdeviceError;
+ /// TSS client version string sent in requests
+ const TSS_CLIENT_VERSION_STRING: &str = "libauthinstall-1033.0.2";
+ /// Apple's TSS endpoint URL
+-const TSS_CONTROLLER_ACTION_URL: &str = "http://gs.apple.com/TSS/controller?action=2";
++const TSS_CONTROLLER_ACTION_URL: &str = "https://gs.apple.com/TSS/controller?action=2";
++/// Full encoded HTTP response, including headers and transfer framing.
++const TSS_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
++const TSS_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+ 
+ /// Represents a TSS request to Apple's signing server
+ #[derive(Debug)]
+@@ -73,15 +76,20 @@ impl TSSRequest {
+             "Sending TSS request: {}",
+             crate::pretty_print_dictionary(&self.inner)
+         );
+-        // The TSS controller is plain HTTP, so no TLS/crypto provider is needed.
++        // A single authenticated HTTPS request. No redirect or HTTP fallback;
++        // the deadline includes DNS/TCP/TLS and bounds every response read.
+         let res = crate::http::HttpRequest::post(TSS_CONTROLLER_ACTION_URL)
+             .header("Cache-Control", "no-cache")
+             .header("Content-type", "text/xml; charset=\"utf-8\"")
+             .header("User-Agent", "InetURL/1.0")
+             .body(plist_to_xml_bytes(&self.inner))
+-            .send()
+-            .await?
+-            .text();
++            .send_bounded(TSS_MAX_RESPONSE_BYTES, TSS_REQUEST_DEADLINE)
++            .await?;
++        if res.status != 200 {
++            return Err(IdeviceError::Http("TSS HTTP status was not 200".into()));
++        }
++        let res = String::from_utf8(res.body)
++            .map_err(|_| IdeviceError::Http("TSS response was not UTF-8".into()))?;
+ 
+         debug!("Apple responded with {res}");
+         let trimmed = res.trim_start_matches("STATUS=0&");
 diff --git a/idevice/src/xpc/bounds.rs b/idevice/src/xpc/bounds.rs
 new file mode 100644
+index 0000000..68545a2
 --- /dev/null
 +++ b/idevice/src/xpc/bounds.rs
 @@ -0,0 +1,81 @@
@@ -85,6 +836,7 @@ new file mode 100644
 +    }
 +}
 diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
+index afa8fe1..8db0e7d 100644
 --- a/idevice/src/xpc/format.rs
 +++ b/idevice/src/xpc/format.rs
 @@ -1,6 +1,4 @@
@@ -94,7 +846,7 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
      io::{BufRead, Cursor, Read},
      ops::{BitOr, BitOrAssign},
  };
-@@ -10,6 +8,7 @@
+@@ -10,6 +8,7 @@ use serde::{Deserialize, Serialize};
  use tracing::{debug, warn};
  
  use super::errors::XpcError;
@@ -102,7 +854,7 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
  use crate::{CdTunnelError, IdeviceError};
  
  #[derive(Clone, Copy, Debug)]
-@@ -151,32 +150,50 @@
+@@ -151,32 +150,50 @@ impl From<plist::Value> for XPCObject {
  }
  
  impl XPCObject {
@@ -150,8 +902,6 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
 -                    "msg_id": *msg_id,
 -                    "data": data.to_plist(),
 -                })
--            }
--        }
 +                // Conversion adds a dictionary and a scalar beside the child.
 +                budget.children(2)?;
 +                budget.bytes("msg_id".len() + "data".len())?;
@@ -161,12 +911,13 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
 +                dict.insert("msg_id".into(), plist::Value::Integer((*msg_id).into()));
 +                dict.insert("data".into(), value);
 +                plist::Value::Dictionary(dict)
-+            }
+             }
+-        }
 +        })
      }
  
      pub fn encode(&self) -> Result<Vec<u8>, IdeviceError> {
-@@ -273,6 +290,7 @@
+@@ -273,6 +290,7 @@ impl XPCObject {
      }
  
      pub fn decode(buf: &[u8]) -> Result<Self, IdeviceError> {
@@ -174,17 +925,15 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
          if buf.len() < 8 {
              return Err(IdeviceError::NotEnoughBytes(buf.len(), 8));
          }
-@@ -288,10 +306,33 @@
+@@ -288,10 +306,33 @@ impl XPCObject {
              return Err(XpcError::UnexpectedXpcVersion.into());
          }
  
 -        Self::decode_object(&mut Cursor::new(&buf[8..]))
--    }
--
--    fn decode_object(mut cursor: &mut Cursor<&[u8]>) -> Result<Self, IdeviceError> {
 +        Self::decode_object(&mut Cursor::new(&buf[8..]), 1, &mut Budget::new())
-+    }
-+
+     }
+ 
+-    fn decode_object(mut cursor: &mut Cursor<&[u8]>) -> Result<Self, IdeviceError> {
 +    fn require_remaining(cursor: &Cursor<&[u8]>, length: usize) -> Result<(), IdeviceError> {
 +        let position = usize::try_from(cursor.position())
 +            .map_err(|_| IdeviceError::NotEnoughBytes(0, length))?;
@@ -212,7 +961,7 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
          let mut buf_32: [u8; 4] = Default::default();
          cursor.read_exact(&mut buf_32)?;
          let xpc_type = u32::from_le_bytes(buf_32);
-@@ -305,22 +346,13 @@
+@@ -305,22 +346,13 @@ impl XPCObject {
                  let _l = u32::from_le_bytes(buf_32);
                  cursor.read_exact(&mut buf_32)?;
                  let num_entries = u32::from_le_bytes(buf_32);
@@ -241,7 +990,7 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
                  }
                  Ok(XPCObject::Dictionary(ret))
              }
-@@ -329,10 +361,11 @@
+@@ -329,10 +361,11 @@ impl XPCObject {
                  let _l = u32::from_le_bytes(buf_32);
                  cursor.read_exact(&mut buf_32)?;
                  let num_entries = u32::from_le_bytes(buf_32);
@@ -254,7 +1003,7 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
                  }
                  Ok(XPCObject::Array(ret))
              }
-@@ -365,19 +398,7 @@
+@@ -365,19 +398,7 @@ impl XPCObject {
                  // 'l' includes utf8 '\0' character.
                  cursor.read_exact(&mut buf_32)?;
                  let l = u32::from_le_bytes(buf_32) as usize;
@@ -275,7 +1024,7 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
              }
              XPCType::Bool => {
                  let mut buf: [u8; 4] = Default::default();
-@@ -388,10 +409,13 @@
+@@ -388,10 +409,13 @@ impl XPCObject {
                  cursor.read_exact(&mut buf_32)?;
                  let l = u32::from_le_bytes(buf_32) as usize;
                  let padding = Self::calculate_padding(l);
@@ -290,7 +1039,7 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
                  Ok(XPCObject::Data(data))
              }
              XPCType::Uuid => {
-@@ -405,7 +429,7 @@
+@@ -405,7 +429,7 @@ impl XPCObject {
                  let msg_id = u64::from_le_bytes(id_buf);
  
                  // The next thing in the stream is a full XPC object
@@ -299,7 +1048,7 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
                  Ok(XPCObject::FileTransfer {
                      msg_id,
                      data: Box::new(inner),
-@@ -508,16 +532,14 @@
+@@ -508,16 +532,14 @@ impl XPCMessage {
          }
  
          let flags = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
@@ -320,7 +1069,7 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
                  data.len()
              );
              Err(CdTunnelError::SizeMismatch)?
-@@ -525,8 +547,8 @@
+@@ -525,8 +547,8 @@ impl XPCMessage {
  
          let res = XPCMessage {
              flags,
@@ -332,9 +1081,10 @@ diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
                  None
              },
 diff --git a/idevice/src/xpc/http2/frame.rs b/idevice/src/xpc/http2/frame.rs
+index fa3a70f..5f473e1 100644
 --- a/idevice/src/xpc/http2/frame.rs
 +++ b/idevice/src/xpc/http2/frame.rs
-@@ -6,6 +6,8 @@
+@@ -6,6 +6,8 @@ use crate::xpc::errors::XpcError;
  /// Fixed HTTP/2 frame header size: 3-byte length, 1-byte type, 1-byte flags,
  /// 4-byte stream id.
  const FRAME_HEADER_LEN: usize = 9;
@@ -343,7 +1093,7 @@ diff --git a/idevice/src/xpc/http2/frame.rs b/idevice/src/xpc/http2/frame.rs
  
  pub trait HttpFrame {
      fn serialize(&self) -> Vec<u8>;
-@@ -28,16 +30,28 @@
+@@ -28,16 +30,28 @@ impl Frame {
      /// caller should read more bytes and retry). On success returns the frame
      /// and how many bytes it consumed, so the caller can drain exactly that much
      /// — this keeps frame reassembly cancellation-safe: a partially-received
@@ -375,7 +1125,7 @@ diff --git a/idevice/src/xpc/http2/frame.rs b/idevice/src/xpc/http2/frame.rs
  
          let total = FRAME_HEADER_LEN + frame_len;
          if buf.len() < total {
-@@ -46,12 +60,18 @@
+@@ -46,12 +60,18 @@ impl Frame {
          let body = &buf[FRAME_HEADER_LEN..total];
  
          let frame = match frame_type {
@@ -400,7 +1150,7 @@ diff --git a/idevice/src/xpc/http2/frame.rs b/idevice/src/xpc/http2/frame.rs
              0x03 => Self::RstStream(RstStreamFrame { stream_id }),
              0x04 => {
                  // settings: a sequence of (u16 identifier, u32 value) entries
-@@ -88,7 +108,10 @@
+@@ -88,7 +108,10 @@ impl Frame {
                          "HTTP/2 window update frame body was not 4 bytes".into(),
                      ));
                  }
@@ -412,7 +1162,7 @@ diff --git a/idevice/src/xpc/http2/frame.rs b/idevice/src/xpc/http2/frame.rs
                  Self::WindowUpdate(WindowUpdateFrame {
                      increment_size: window,
                      stream_id,
-@@ -172,11 +195,12 @@
+@@ -172,11 +195,12 @@ impl HttpFrame for WindowUpdateFrame {
  /// We don't actually care about this frame according to spec. This is just to open new channels.
  pub struct HeadersFrame {
      pub stream_id: u32,
@@ -426,7 +1176,7 @@ diff --git a/idevice/src/xpc/http2/frame.rs b/idevice/src/xpc/http2/frame.rs
          res.extend(self.stream_id.to_be_bytes());
          res
      }
-@@ -191,6 +215,8 @@
+@@ -191,6 +215,8 @@ pub struct RstStreamFrame {
  pub struct DataFrame {
      pub stream_id: u32,
      pub payload: Vec<u8>,
@@ -436,6 +1186,7 @@ diff --git a/idevice/src/xpc/http2/frame.rs b/idevice/src/xpc/http2/frame.rs
      pub end_stream: bool,
  }
 diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
+index 7681a03..5e4f727 100644
 --- a/idevice/src/xpc/http2/mod.rs
 +++ b/idevice/src/xpc/http2/mod.rs
 @@ -1,319 +1,516 @@
@@ -566,6 +1317,21 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 -    /// complete. Cancellation-safe: the single `read` is cancel-safe (no bytes
 -    /// lost if the future is dropped on `Pending`), and any bytes already
 -    /// buffered persist in `self` for the next call.
+-    async fn next_frame(&mut self) -> Result<frame::Frame, IdeviceError> {
+-        loop {
+-            if let Some((frame, consumed)) = frame::Frame::parse(&self.recv_buf)? {
+-                self.recv_buf.drain(..consumed);
+-                return Ok(frame);
+-            }
+-            let mut tmp = [0u8; 16384];
+-            let n = self.inner.read(&mut tmp).await?;
+-            if n == 0 {
+-                return Err(IdeviceError::UnexpectedResponse(
+-                    "HTTP/2 connection closed by peer".into(),
+-                ));
+-            }
+-            self.recv_buf.extend_from_slice(&tmp[..n]);
+-        }
 +    pub(super) fn close(&mut self) {
 +        self.inner.take();
 +        self.streams.clear();
@@ -599,8 +1365,17 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +            pending_credit: 0, local_ended: false, remote_ended: false,
 +        });
 +        Ok(())
-+    }
-+
+     }
+ 
+-    pub async fn set_settings(
+-        &mut self,
+-        settings: Vec<frame::Setting>,
+-        stream_id: u32,
+-    ) -> Result<(), IdeviceError> {
+-        let frame = frame::SettingsFrame {
+-            settings,
+-            stream_id,
+-            flags: 0,
 +    fn retire(&mut self, id: u32) -> Result<(), IdeviceError> {
 +        if let Some(stream) = self.streams.remove(&id) {
 +            let Some(bytes) = self.cached_bytes.checked_sub(stream.cached_bytes) else {
@@ -627,10 +1402,21 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +    fn retire_if_closed(&mut self, id: u32) -> Result<(), IdeviceError> {
 +        if self.streams.get(&id).is_some_and(|s| s.local_ended && s.remote_ended && s.cache.is_empty()) {
 +            self.retire(id)?;
-+        }
-+        Ok(())
-+    }
-+
+         }
+-        .serialize();
+-        self.inner.write_all(&frame).await?;
+-        self.inner.flush().await?;
+         Ok(())
+     }
+ 
+-    pub async fn window_update(
+-        &mut self,
+-        increment_size: u32,
+-        stream_id: u32,
+-    ) -> Result<(), IdeviceError> {
+-        let frame = frame::WindowUpdateFrame {
+-            increment_size,
+-            stream_id,
 +    fn queue_write(&mut self, bytes: Vec<u8>, action: WriteAction) -> Result<(), IdeviceError> {
 +        if self.pending_write.is_some() || bytes.len() > frame::MAX_FRAME_PAYLOAD + 9 {
 +            return self.fail(error("HTTP/2 output frame limit"));
@@ -676,10 +1462,19 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +                stream.local_ended = true;
 +                self.retire_if_closed(id)?;
 +            }
-+        }
-+        Ok(())
-+    }
-+
+         }
+-        .serialize();
+-        self.inner.write_all(&frame).await?;
+-        self.inner.flush().await?;
+         Ok(())
+     }
+ 
+-    pub async fn open_stream(&mut self, stream_id: u32) -> Result<(), IdeviceError> {
+-        // Sometimes Apple is silly and sends data to a stream that isn't open
+-        self.cache.entry(stream_id).or_default();
+-        let frame = frame::HeadersFrame { stream_id }.serialize();
+-        self.inner.write_all(&frame).await?;
+-        self.inner.flush().await?;
 +    async fn flush_write(&mut self) -> Result<(), IdeviceError> {
 +        self.check_open()?;
 +        while self.pending_write.is_some() {
@@ -699,9 +1494,11 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +            let pending = self.pending_write.as_mut().ok_or_else(|| error("HTTP/2 missing output frame"))?;
 +            pending.offset += count;
 +        }
-+        Ok(())
-+    }
-+
+         Ok(())
+     }
+ 
+-    pub async fn send(&mut self, payload: Vec<u8>, stream_id: u32) -> Result<(), IdeviceError> {
+-        self.send_inner(payload, stream_id, false).await
 +    async fn flush_output(&mut self) -> Result<(), IdeviceError> {
 +        loop {
 +            self.flush_write().await?;
@@ -724,55 +1521,23 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +            if let Err(reason) = io.flush().await { return self.fail(reason.into()); }
 +            return Ok(());
 +        }
-+    }
-+
-     async fn next_frame(&mut self) -> Result<frame::Frame, IdeviceError> {
+     }
+ 
+-    /// Sends `payload` and closes our half of the stream with END_STREAM.
+-    ///
+-    /// Used to finish an outbound file transfer: the device resets the stream
+-    /// once it has the payload, and [`Self::pump`] treats that reset as normal
+-    /// completion rather than an error.
+-    pub async fn send_end_stream(
+-        &mut self,
+-        payload: Vec<u8>,
+-        stream_id: u32,
+-    ) -> Result<(), IdeviceError> {
+-        self.finished_file_transfer_streams.insert(stream_id);
+-        self.send_inner(payload, stream_id, true).await
++    async fn next_frame(&mut self) -> Result<frame::Frame, IdeviceError> {
 +        self.check_open()?;
-         loop {
--            if let Some((frame, consumed)) = frame::Frame::parse(&self.recv_buf)? {
--                self.recv_buf.drain(..consumed);
--                return Ok(frame);
--            }
--            let mut tmp = [0u8; 16384];
--            let n = self.inner.read(&mut tmp).await?;
--            if n == 0 {
--                return Err(IdeviceError::UnexpectedResponse(
--                    "HTTP/2 connection closed by peer".into(),
--                ));
--            }
--            self.recv_buf.extend_from_slice(&tmp[..n]);
--        }
--    }
--
--    pub async fn set_settings(
--        &mut self,
--        settings: Vec<frame::Setting>,
--        stream_id: u32,
--    ) -> Result<(), IdeviceError> {
--        let frame = frame::SettingsFrame {
--            settings,
--            stream_id,
--            flags: 0,
--        }
--        .serialize();
--        self.inner.write_all(&frame).await?;
--        self.inner.flush().await?;
--        Ok(())
--    }
--
--    pub async fn window_update(
--        &mut self,
--        increment_size: u32,
--        stream_id: u32,
--    ) -> Result<(), IdeviceError> {
--        let frame = frame::WindowUpdateFrame {
--            increment_size,
--            stream_id,
--        }
--        .serialize();
--        self.inner.write_all(&frame).await?;
--        self.inner.flush().await?;
--        Ok(())
++        loop {
 +            match frame::Frame::parse(&self.recv_buf) {
 +                Ok(Some((frame, consumed))) => { self.recv_buf.drain(..consumed); return Ok(frame); },
 +                Ok(None) => {}, Err(reason) => return self.fail(reason),
@@ -788,8 +1553,23 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +            }
 +            self.recv_buf.extend_from_slice(&bytes[..count]);
 +        }
-+    }
-+
+     }
+ 
+-    async fn send_inner(
+-        &mut self,
+-        payload: Vec<u8>,
+-        stream_id: u32,
+-        end_stream: bool,
+-    ) -> Result<(), IdeviceError> {
+-        const MAX_FRAME_SIZE: usize = 16384;
+-        let mut chunks = payload.chunks(MAX_FRAME_SIZE).peekable();
+-        // Always send at least one frame, even for an empty payload. An empty
+-        // DATA frame costs no flow-control window, so send it directly.
+-        if chunks.peek().is_none() {
+-            let frame = frame::DataFrame {
+-                stream_id,
+-                payload: Vec::new(),
+-                end_stream,
 +    pub async fn set_settings(&mut self, settings: Vec<frame::Setting>, stream_id: u32) -> Result<(), IdeviceError> {
 +        self.flush_output().await?;
 +        if stream_id != 0 || settings.len() > frame::MAX_FRAME_PAYLOAD / 6 {
@@ -809,8 +1589,22 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +                Setting::MaxConcurrentStreams(size) if *size as usize > MAX_STREAMS =>
 +                    return self.fail(error("HTTP/2 advertised stream limit")),
 +                _ => {},
-+            }
-+        }
+             }
+-            .serialize();
+-            self.inner.write_all(&frame).await?;
+-            self.inner.flush().await?;
+-            return Ok(());
+         }
+-        while let Some(chunk) = chunks.next() {
+-            let need = chunk.len() as i64;
+-            // Respect the peer's flow-control window: a DATA frame must not exceed
+-            // either the connection-level or the stream-level send window, or the
+-            // peer aborts the connection with a GOAWAY (FLOW_CONTROL_ERROR). When
+-            // either window is exhausted, pump inbound frames until the peer grants
+-            // more room with a WINDOW_UPDATE. (Matters for large payloads like
+-            // pasteboard images; small ones fit in the initial 64 KiB window.)
+-            while self.conn_send_window < need || self.stream_send_window(stream_id) < need {
+-                self.pump().await?;
 +        self.queue_write(frame::SettingsFrame { settings, stream_id, flags: 0 }.serialize(), action)?;
 +        self.flush_output().await
 +    }
@@ -828,77 +1622,31 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +            let stream = &self.streams[&stream_id];
 +            if stream.recv_window + increment as i64 + stream.cached_bytes as i64 > MAX_STREAM_BYTES as i64 {
 +                return self.fail(error("HTTP/2 stream receive credit limit"));
-+            }
+             }
+-            let frame = frame::DataFrame {
+-                stream_id,
+-                payload: chunk.to_vec(),
+-                // Only the last chunk carries END_STREAM.
+-                end_stream: end_stream && chunks.peek().is_none(),
 +            WriteAction::StreamCredit(stream_id, increment)
 +        };
 +        self.queue_write(frame::WindowUpdateFrame { increment_size: increment, stream_id }.serialize(), action)?;
 +        self.flush_output().await
-     }
- 
-     pub async fn open_stream(&mut self, stream_id: u32) -> Result<(), IdeviceError> {
--        // Sometimes Apple is silly and sends data to a stream that isn't open
--        self.cache.entry(stream_id).or_default();
--        let frame = frame::HeadersFrame { stream_id }.serialize();
--        self.inner.write_all(&frame).await?;
--        self.inner.flush().await?;
--        Ok(())
--    }
--
++    }
++
++    pub async fn open_stream(&mut self, stream_id: u32) -> Result<(), IdeviceError> {
 +        self.flush_output().await?;
 +        self.ensure_stream(stream_id)?;
 +        if self.streams[&stream_id].local_ended { return Err(error("HTTP/2 local stream is closed")); }
 +        self.queue_write(frame::HeadersFrame { stream_id, end_stream: false }.serialize(), WriteAction::None)?;
 +        self.flush_output().await
 +    }
-     pub async fn send(&mut self, payload: Vec<u8>, stream_id: u32) -> Result<(), IdeviceError> {
-         self.send_inner(payload, stream_id, false).await
-     }
--
--    /// Sends `payload` and closes our half of the stream with END_STREAM.
--    ///
--    /// Used to finish an outbound file transfer: the device resets the stream
--    /// once it has the payload, and [`Self::pump`] treats that reset as normal
--    /// completion rather than an error.
--    pub async fn send_end_stream(
--        &mut self,
--        payload: Vec<u8>,
--        stream_id: u32,
--    ) -> Result<(), IdeviceError> {
--        self.finished_file_transfer_streams.insert(stream_id);
++    pub async fn send(&mut self, payload: Vec<u8>, stream_id: u32) -> Result<(), IdeviceError> {
++        self.send_inner(payload, stream_id, false).await
++    }
 +    pub async fn send_end_stream(&mut self, payload: Vec<u8>, stream_id: u32) -> Result<(), IdeviceError> {
-         self.send_inner(payload, stream_id, true).await
-     }
--
--    async fn send_inner(
--        &mut self,
--        payload: Vec<u8>,
--        stream_id: u32,
--        end_stream: bool,
--    ) -> Result<(), IdeviceError> {
--        const MAX_FRAME_SIZE: usize = 16384;
--        let mut chunks = payload.chunks(MAX_FRAME_SIZE).peekable();
--        // Always send at least one frame, even for an empty payload. An empty
--        // DATA frame costs no flow-control window, so send it directly.
--        if chunks.peek().is_none() {
--            let frame = frame::DataFrame {
--                stream_id,
--                payload: Vec::new(),
--                end_stream,
--            }
--            .serialize();
--            self.inner.write_all(&frame).await?;
--            self.inner.flush().await?;
--            return Ok(());
--        }
--        while let Some(chunk) = chunks.next() {
--            let need = chunk.len() as i64;
--            // Respect the peer's flow-control window: a DATA frame must not exceed
--            // either the connection-level or the stream-level send window, or the
--            // peer aborts the connection with a GOAWAY (FLOW_CONTROL_ERROR). When
--            // either window is exhausted, pump inbound frames until the peer grants
--            // more room with a WINDOW_UPDATE. (Matters for large payloads like
--            // pasteboard images; small ones fit in the initial 64 KiB window.)
--            while self.conn_send_window < need || self.stream_send_window(stream_id) < need {
++        self.send_inner(payload, stream_id, true).await
++    }
 +    async fn send_inner(&mut self, payload: Vec<u8>, stream_id: u32, end_stream: bool) -> Result<(), IdeviceError> {
 +        self.flush_output().await?;
 +        self.ensure_stream(stream_id)?;
@@ -910,18 +1658,11 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +            // Empty DATA (including END_STREAM) costs no credit, even when
 +            // a peer SETTINGS shrink has made a stream send window negative.
 +            while need > 0 && (self.conn_send_window < need || self.streams[&stream_id].send_window < need) {
-                 self.pump().await?;
--            }
--            let frame = frame::DataFrame {
--                stream_id,
--                payload: chunk.to_vec(),
--                // Only the last chunk carries END_STREAM.
--                end_stream: end_stream && chunks.peek().is_none(),
--            }
++                self.pump().await?;
++                self.ensure_stream(stream_id)?;
+             }
 -            .serialize();
 -            self.inner.write_all(&frame).await?;
-+                self.ensure_stream(stream_id)?;
-+            }
 +            let last = offset + length == payload.len();
 +            let ending = end_stream && last;
 +            let bytes = frame::DataFrame { stream_id, payload: payload[offset..offset + length].to_vec(),
@@ -933,11 +1674,16 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 -                .stream_send_windows
 -                .get_mut(&stream_id)
 -                .expect("seeded by stream_send_window above") -= need;
--        }
++            self.streams.get_mut(&stream_id).ok_or_else(|| error("HTTP/2 missing send stream"))?.send_window -= need;
++            if ending { self.finished_file_transfer_streams.insert(stream_id); }
++            self.flush_output().await?;
++            offset += length;
++            if last { return Ok(()); }
+         }
 -        self.inner.flush().await?;
 -        Ok(())
--    }
--
+     }
+ 
 -    /// The remaining send window for `stream_id`, seeding it to the peer's current
 -    /// initial window size the first time we touch the stream.
 -    fn stream_send_window(&mut self, stream_id: u32) -> i64 {
@@ -945,18 +1691,6 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 -            .stream_send_windows
 -            .entry(stream_id)
 -            .or_insert(self.peer_initial_window)
--    }
--
--    /// Reads the next buffered payload from whichever of `stream_ids` produces
--    /// one first, returning it with the stream it came from.
-+            self.streams.get_mut(&stream_id).ok_or_else(|| error("HTTP/2 missing send stream"))?.send_window -= need;
-+            if ending { self.finished_file_transfer_streams.insert(stream_id); }
-+            self.flush_output().await?;
-+            offset += length;
-+            if last { return Ok(()); }
-+        }
-+    }
-+
 +    fn pop_cached(&mut self, stream_id: u32) -> Result<Option<Vec<u8>>, IdeviceError> {
 +        let Some(stream) = self.streams.get_mut(&stream_id) else { return Ok(None); };
 +        let Some(data) = stream.cache.pop_front() else { return Ok(None); };
@@ -987,7 +1721,10 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +        self.pending_conn_credit = conn_credit;
 +        self.retire_if_closed(stream_id)?;
 +        Ok(Some(data.bytes))
-+    }
+     }
+-
+-    /// Reads the next buffered payload from whichever of `stream_ids` produces
+-    /// one first, returning it with the stream it came from.
      pub async fn read_any(&mut self, stream_ids: &[u32]) -> Result<(u32, Vec<u8>), IdeviceError> {
 -        for id in stream_ids {
 -            self.cache.entry(*id).or_default();
@@ -1017,16 +1754,15 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
              for id in stream_ids {
 -                if let Some(d) = self.cache.get_mut(id).and_then(|c| c.pop_front()) {
 -                    return Ok((*id, d));
--                }
 +                if let Some(data) = self.pop_cached(*id)? {
 +                    // No await after consumption: cancellation cannot lose data.
 +                    return Ok((*id, data));
-+                }
-+            }
+                 }
+             }
 +            if stream_ids.iter().all(|id| self.is_retired(*id)
 +                || self.streams.get(id).is_some_and(|s| s.remote_ended)) {
 +                return Err(error("HTTP/2 requested streams have ended"));
-             }
++            }
              self.pump().await?;
          }
      }
@@ -1039,13 +1775,6 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 -                return Ok(d);
 -            }
 -            self.pump().await?;
--        }
--    }
--
--    /// Read and handle a single inbound frame: ack SETTINGS (applying any
--    /// `InitialWindowSize` change), apply WINDOW_UPDATEs to our send windows,
--    /// replenish the peer's receive window for inbound DATA and buffer that DATA
--    /// by stream. GOAWAY / RST_STREAM surface as errors via [`frame::Frame::next`].
 +        self.read_any(&[stream_id]).await.map(|(_, data)| data)
 +    }
 +
@@ -1056,7 +1785,7 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +        if stream.remote_ended { return self.fail(error("HTTP/2 DATA after END_STREAM")); }
 +        if length as i64 > self.conn_recv_window || length as i64 > stream.recv_window {
 +            return self.fail(error("HTTP/2 receive flow-control limit"));
-+        }
+         }
 +        if stream.cached_bytes.checked_add(length).is_none_or(|n| n > MAX_STREAM_BYTES)
 +            || self.cached_bytes.checked_add(length).is_none_or(|n| n > MAX_CACHE_BYTES)
 +            || stream.cache.len() >= MAX_STREAM_FRAMES || self.cached_frames >= MAX_CACHE_FRAMES {
@@ -1072,8 +1801,12 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +        if data.end_stream { stream.pending_credit = 0; }
 +        stream.cache.push_back(CachedData { bytes: data.payload, flow_bytes: length });
 +        Ok(())
-+    }
-+
+     }
+ 
+-    /// Read and handle a single inbound frame: ack SETTINGS (applying any
+-    /// `InitialWindowSize` change), apply WINDOW_UPDATEs to our send windows,
+-    /// replenish the peer's receive window for inbound DATA and buffer that DATA
+-    /// by stream. GOAWAY / RST_STREAM surface as errors via [`frame::Frame::next`].
      async fn pump(&mut self) -> Result<(), IdeviceError> {
 -        let frame = self.next_frame().await?;
 -        match frame {
@@ -1108,7 +1841,9 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 -                .serialize();
 -                self.inner.write_all(&ack).await?;
 -                self.inner.flush().await?;
--            }
++                self.queue_write(frame::SettingsFrame { settings: Vec::new(), stream_id: 0, flags: 1 }.serialize(), WriteAction::None)?;
++                self.flush_output().await?;
+             }
 -            frame::Frame::WindowUpdate(w) => {
 -                if w.stream_id == 0 {
 -                    self.conn_send_window += w.increment_size as i64;
@@ -1118,8 +1853,22 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 -                        .stream_send_windows
 -                        .entry(w.stream_id)
 -                        .or_insert(initial) += w.increment_size as i64;
--                }
--            }
++            frame::Frame::WindowUpdate(update) => {
++                if update.increment_size == 0 || update.increment_size > MAX_WINDOW as u32 {
++                    return self.fail(error("HTTP/2 invalid peer window update"));
++                }
++                if update.stream_id == 0 {
++                    let next = self.conn_send_window + update.increment_size as i64;
++                    if next > MAX_WINDOW { return self.fail(error("HTTP/2 send window overflow")); }
++                    self.conn_send_window = next;
++                } else if let Some(stream) = self.streams.get_mut(&update.stream_id) {
++                    let next = stream.send_window + update.increment_size as i64;
++                    if next > MAX_WINDOW { return self.fail(error("HTTP/2 send window overflow")); }
++                    stream.send_window = next;
++                } else if !self.is_retired(update.stream_id) {
++                    return self.fail(error("HTTP/2 window update for idle stream"));
+                 }
+             }
 -            frame::Frame::RstStream(rst) => {
 -                if self.finished_file_transfer_streams.remove(&rst.stream_id) {
 -                    debug!(
@@ -1128,8 +1877,13 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 -                    );
 -                } else {
 -                    return Err(crate::xpc::errors::XpcError::HttpStreamReset.into());
--                }
--            }
++            frame::Frame::RstStream(reset) => {
++                if self.finished_file_transfer_streams.contains(&reset.stream_id) {
++                    self.retire(reset.stream_id)?;
++                } else if !self.is_retired(reset.stream_id) {
++                    return self.fail(crate::xpc::errors::XpcError::HttpStreamReset.into());
+                 }
+             }
 -            frame::Frame::Data(data_frame) => {
 -                debug!(
 -                    "Got data frame for {} with {} bytes",
@@ -1159,32 +1913,11 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 -                    let conn = frame::WindowUpdateFrame {
 -                        increment_size: len,
 -                        stream_id: 0,
-+                self.queue_write(frame::SettingsFrame { settings: Vec::new(), stream_id: 0, flags: 1 }.serialize(), WriteAction::None)?;
-+                self.flush_output().await?;
-+            }
-+            frame::Frame::WindowUpdate(update) => {
-+                if update.increment_size == 0 || update.increment_size > MAX_WINDOW as u32 {
-+                    return self.fail(error("HTTP/2 invalid peer window update"));
-+                }
-+                if update.stream_id == 0 {
-+                    let next = self.conn_send_window + update.increment_size as i64;
-+                    if next > MAX_WINDOW { return self.fail(error("HTTP/2 send window overflow")); }
-+                    self.conn_send_window = next;
-+                } else if let Some(stream) = self.streams.get_mut(&update.stream_id) {
-+                    let next = stream.send_window + update.increment_size as i64;
-+                    if next > MAX_WINDOW { return self.fail(error("HTTP/2 send window overflow")); }
-+                    stream.send_window = next;
-+                } else if !self.is_retired(update.stream_id) {
-+                    return self.fail(error("HTTP/2 window update for idle stream"));
-+                }
-+            }
-+            frame::Frame::RstStream(reset) => {
-+                if self.finished_file_transfer_streams.contains(&reset.stream_id) {
-+                    self.retire(reset.stream_id)?;
-+                } else if !self.is_retired(reset.stream_id) {
-+                    return self.fail(crate::xpc::errors::XpcError::HttpStreamReset.into());
-+                }
-+            }
+-                    }
+-                    .serialize();
+-                    let stream = frame::WindowUpdateFrame {
+-                        increment_size: len,
+-                        stream_id,
 +            frame::Frame::Headers(headers) => {
 +                if let Err(reason) = self.ensure_stream(headers.stream_id) { return self.fail(reason); }
 +                if headers.end_stream {
@@ -1193,37 +1926,27 @@ diff --git a/idevice/src/xpc/http2/mod.rs b/idevice/src/xpc/http2/mod.rs
 +                        stream.pending_credit = 0;
                      }
 -                    .serialize();
--                    let stream = frame::WindowUpdateFrame {
--                        increment_size: len,
--                        stream_id,
--                    }
--                    .serialize();
 -                    self.inner.write_all(&conn).await?;
 -                    self.inner.write_all(&stream).await?;
 -                    self.inner.flush().await?;
--                }
--            }
++                    self.retire_if_closed(headers.stream_id)?;
+                 }
+             }
 -            _ => {
 -                // SETTINGS ack / HEADERS — nothing to do.
 -            }
--        }
--        Ok(())
--    }
--}
-+                    self.retire_if_closed(headers.stream_id)?;
-+                }
-+            }
 +            frame::Frame::Data(data) => self.cache_data(data)?,
 +            frame::Frame::Settings(_) => {},
-+        }
-+        Ok(())
-+    }
-+}
+         }
+         Ok(())
+     }
+ }
 +
 +#[cfg(test)]
 +mod tests;
 diff --git a/idevice/src/xpc/http2/tests.rs b/idevice/src/xpc/http2/tests.rs
 new file mode 100644
+index 0000000..c3dbfc2
 --- /dev/null
 +++ b/idevice/src/xpc/http2/tests.rs
 @@ -0,0 +1,352 @@
@@ -1580,31 +2303,99 @@ new file mode 100644
 +    assert!(client.streams.is_empty());
 +}
 diff --git a/idevice/src/xpc/mod.rs b/idevice/src/xpc/mod.rs
+index bd0c33f..c966bb3 100644
 --- a/idevice/src/xpc/mod.rs
 +++ b/idevice/src/xpc/mod.rs
-@@ -5,8 +5,10 @@
+@@ -5,8 +5,10 @@ use futures::Stream;
  use http2::Setting;
  use tracing::debug;
  
 -use crate::{CdTunnelError, IdeviceError, ReadWrite, xpc};
--
 +use crate::{IdeviceError, ReadWrite, xpc};
-+
+ 
 +mod bounds;
 +mod object_limits;
  pub mod errors;
  mod format;
  mod http2;
-@@ -21,8 +23,6 @@
+@@ -21,8 +23,47 @@ const REPLY_CHANNEL: u32 = 3;
  /// streams must be odd, and 1/3 are taken by the root and reply channels.
  const FIRST_OUTBOUND_FILE_STREAM: u32 = 5;
  
 -/// Fixed XPC message-wrapper header: magic + flags + body length + message id.
 -const XPC_WRAPPER_LEN: usize = 24;
++static HANDSHAKE_UUID: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
++
++/// The UUID this host presents in every RSD handshake, unless one is passed to
++/// [`RemoteXpcClient::send_device_handshake_with_uuid`].
++///
++/// Since iOS 27.2 the device remembers the handshake UUID of the last RSD peer
++/// on a tunnel (even after it disconnects). When a later connection presents a
++/// different UUID it re-attaches the peer and closes every service listener it
++/// advertised, to the newcomer and to earlier connections alike.
++pub fn default_handshake_uuid() -> uuid::Uuid {
++    *HANDSHAKE_UUID.get_or_init(|| match host_name() {
++        Some(name) => uuid::Uuid::new_v3(&uuid::Uuid::NAMESPACE_DNS, name.as_bytes()),
++        None => uuid::Uuid::new_v3(&uuid::Uuid::NAMESPACE_DNS, b"dsh-go-ios-rsd-peer"),
++    })
++}
++
++pub fn set_default_handshake_uuid(uuid: uuid::Uuid) -> Result<(), uuid::Uuid> {
++    HANDSHAKE_UUID.set(uuid)
++}
++
++#[cfg(unix)]
++fn host_name() -> Option<String> {
++    let mut buf = [0u8; 256];
++    let ret = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
++    if ret != 0 {
++        return None;
++    }
++    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
++    let name = std::str::from_utf8(&buf[..len]).ok()?;
++    (!name.is_empty()).then(|| name.to_string())
++}
++
++#[cfg(windows)]
++fn host_name() -> Option<String> {
++    std::env::var("COMPUTERNAME").ok().filter(|n| !n.is_empty())
++}
++
++#[cfg(not(any(unix, windows)))]
++fn host_name() -> Option<String> {
++    None
++}
  
  #[derive(Debug)]
  pub struct RemoteXpcClient<R: ReadWrite> {
-@@ -114,18 +114,27 @@
+@@ -87,14 +128,24 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
+     /// Announce ourselves to the device's `remoted` as a modern (non-legacy)
+     /// RemoteXPC peer.
+     ///
+-    /// Send this only on the RSD/remoted control connection
++    /// Send this only on the RSD/remoted control connection. Identifies this
++    /// host with [`default_handshake_uuid`].
+     pub async fn send_device_handshake(&mut self) -> Result<(), IdeviceError> {
++        self.send_device_handshake_with_uuid(default_handshake_uuid())
++            .await
++    }
++
++    /// Like [`Self::send_device_handshake`], identifying this host with `uuid`.
++    pub async fn send_device_handshake_with_uuid(
++        &mut self,
++        uuid: uuid::Uuid,
++    ) -> Result<(), IdeviceError> {
+         const REMOTE_XPC_VERSION_FLAGS: u64 = 0x0100_0000_0000_0006;
+ 
+         let msg = xpc!({
+             "MessageType": "Handshake",
+             "MessagingProtocolVersion": 7u64,
+-            "UUID": uuid::Uuid::new_v4(),
++            "UUID": uuid,
+             "Properties": {
+                 "RemoteXPCVersionFlags": REMOTE_XPC_VERSION_FLAGS,
+                 "SensitivePropertiesVisible": true,
+@@ -114,18 +165,27 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
      }
  
      pub async fn recv_any(&mut self) -> Result<plist::Value, IdeviceError> {
@@ -1638,7 +2429,7 @@ diff --git a/idevice/src/xpc/mod.rs b/idevice/src/xpc/mod.rs
          }
      }
  
-@@ -135,20 +144,22 @@
+@@ -135,20 +195,22 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
      /// message yet.
      fn take_buffered(&mut self, channel: u32) -> Result<Option<XPCMessage>, IdeviceError> {
          let buf = self.partial.entry(channel).or_default();
@@ -1672,7 +2463,7 @@ diff --git a/idevice/src/xpc/mod.rs b/idevice/src/xpc/mod.rs
          loop {
              // Try to decode a whole message from what's already buffered before
              // reading more, so a message split across earlier reads completes.
-@@ -161,13 +172,21 @@
+@@ -161,13 +223,21 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
                          {
                              continue;
                          }
@@ -1697,7 +2488,7 @@ diff --git a/idevice/src/xpc/mod.rs b/idevice/src/xpc/mod.rs
                  }
              }
          }
-@@ -309,10 +328,3 @@
+@@ -309,10 +379,3 @@ impl<R: ReadWrite> RemoteXpcClient<R> {
      }
  }
  
@@ -1710,6 +2501,7 @@ diff --git a/idevice/src/xpc/mod.rs b/idevice/src/xpc/mod.rs
 -}
 diff --git a/idevice/src/xpc/object_limits.rs b/idevice/src/xpc/object_limits.rs
 new file mode 100644
+index 0000000..2aa9f1f
 --- /dev/null
 +++ b/idevice/src/xpc/object_limits.rs
 @@ -0,0 +1,67 @@
@@ -1780,669 +2572,3 @@ new file mode 100644
 +        assert!(budget.enter(MAX_DEPTH + 1).is_err());
 +    }
 +}
-diff --git a/idevice/Cargo.toml b/idevice/Cargo.toml
---- a/idevice/Cargo.toml
-+++ b/idevice/Cargo.toml
-@@ -163,6 +163,7 @@
- installcoordination_proxy = ["xpc"]
- xctest = [
-   "dvt",
-+  "device_info",
-   "installation_proxy",
-   "afc",
-   "dep:uuid",
-diff --git a/idevice/src/remote_pairing/rp_pairing_file.rs b/idevice/src/remote_pairing/rp_pairing_file.rs
---- a/idevice/src/remote_pairing/rp_pairing_file.rs
-+++ b/idevice/src/remote_pairing/rp_pairing_file.rs
-@@ -89,7 +89,7 @@
-     /// Parse from plist bytes (XML or binary).
-     pub fn from_bytes(bytes: &[u8]) -> Result<Self, IdeviceError> {
-         let mut p: Dictionary = plist::from_bytes(bytes)?;
--        debug!("Read dictionary for rppairingfile: {p:#?}");
-+        debug!("Loaded remote pairing record");
-
-         let public_key = match p
-             .remove("public_key")
-diff --git a/idevice/src/services/dvt/device_info.rs b/idevice/src/services/dvt/device_info.rs
---- a/idevice/src/services/dvt/device_info.rs
-+++ b/idevice/src/services/dvt/device_info.rs
-@@ -108,17 +108,15 @@
-
-     /// Returns whether the given PID is currently running
-     pub async fn is_running_pid(&mut self, pid: u32) -> Result<bool, IdeviceError> {
--        self.channel
--            .call_method(
--                Some(Value::String("isRunningPid:".into())),
--                Some(vec![AuxValue::archived_value(Value::Integer(
--                    (pid as i64).into(),
--                ))]),
--                true,
--            )
--            .await?;
--        let data = self.read_reply().await?;
--        Ok(data.as_boolean().unwrap_or(false))
-+        let reply = self.channel.call_method_with_reply(
-+            Some(Value::String("isRunningPid:".into())),
-+            Some(vec![AuxValue::archived_value(Value::Integer((pid as i64).into()))]),
-+        ).await?;
-+        let data = reply.data.ok_or_else(|| IdeviceError::UnexpectedResponse("isRunningPid missing data".into()))?;
-+        data.as_boolean().ok_or_else(|| {
-+            let kind = match data { Value::Integer(_) => "integer", Value::Dictionary(_) => "dictionary", Value::Array(_) => "array", Value::String(_) => "string", _ => "other" };
-+            IdeviceError::UnexpectedResponse(format!("isRunningPid returned {kind}"))
-+        })
-     }
-
-     /// Returns hardware information about the device
-diff --git a/idevice/src/services/dvt/process_control.rs b/idevice/src/services/dvt/process_control.rs
---- a/idevice/src/services/dvt/process_control.rs
-+++ b/idevice/src/services/dvt/process_control.rs
-@@ -295,6 +295,19 @@
-         Ok(())
-     }
-
-+    /// Send SIGKILL and wait for the matching DTX reply before closing anything.
-+    /// The caller still must independently confirm this exact PID has exited.
-+    pub(crate) async fn kill_app_roundtrip(&mut self, pid: u64) -> Result<(), IdeviceError> {
-+        self.channel.call_method_with_reply(
-+            Some(Value::String("sendSignal:toPid:".into())),
-+            Some(vec![
-+                AuxValue::archived_value(Value::Integer(9.into())),
-+                AuxValue::archived_value(Value::Integer((pid as i64).into())),
-+            ]),
-+        ).await?;
-+        Ok(())
-+    }
-+
-     /// Disables memory limits for a process
-     ///
-     /// # Arguments
-diff --git a/idevice/src/services/dvt/xctest/listener.rs b/idevice/src/services/dvt/xctest/listener.rs
---- a/idevice/src/services/dvt/xctest/listener.rs
-+++ b/idevice/src/services/dvt/xctest/listener.rs
-@@ -37,6 +37,9 @@
- /// The default implementation is a no-op for every method.
- #[allow(async_fn_in_trait)]
- pub trait XCUITestListener: Send {
-+    /// Local RSD bootstrap progress; contains only static phase identifiers.
-+    fn bootstrap_stage(&mut self, _stage: &'static str) {}
-+
-     // --- test plan ----------------------------------------------------------
-
-     /// Invoked when the runner begins executing the test plan.
-diff --git a/idevice/src/services/dvt/xctest/mod.rs b/idevice/src/services/dvt/xctest/mod.rs
---- a/idevice/src/services/dvt/xctest/mod.rs
-+++ b/idevice/src/services/dvt/xctest/mod.rs
-@@ -1100,8 +1100,28 @@
-
- fn decode_aux_archive(aux: &AuxValue) -> Result<Value, IdeviceError> {
-     match aux {
--        AuxValue::Array(bytes) => ns_keyed_archive::decode::from_bytes(bytes)
--            .map_err(|_| IdeviceError::UnexpectedResponse("unexpected response".into())),
-+        AuxValue::Array(bytes) => {
-+            let failure = || IdeviceError::UnexpectedResponse("Invalid XCTest archive".into());
-+            let mut value = ns_keyed_archive::decode::from_bytes(bytes).map_err(|_| failure())?;
-+            // The decoder resolves Foundation collections, but leaves fields of custom
-+            // XCTest classes as archive UIDs. Decode each field through the same pool.
-+            // In particular XCTTestIdentifier.c and XCActivityRecord.title are UIDs.
-+            if let Value::Dictionary(fields) = &mut value {
-+                let archive = Value::from_reader(std::io::Cursor::new(bytes)).map_err(|_| failure())?;
-+                for (name, field) in fields.iter_mut() {
-+                    if name == "$class" || !matches!(field, Value::Uid(_)) { continue; }
-+                    let mut referenced = archive.clone();
-+                    let top = referenced.as_dictionary_mut()
-+                        .and_then(|d| d.get_mut("$top"))
-+                        .and_then(Value::as_dictionary_mut).ok_or_else(failure)?;
-+                    top.insert("root".into(), field.clone());
-+                    let mut encoded = Vec::new();
-+                    referenced.to_writer_binary(&mut encoded).map_err(|_| failure())?;
-+                    *field = ns_keyed_archive::decode::from_bytes(&encoded).map_err(|_| failure())?;
-+                }
-+            }
-+            Ok(value)
-+        },
-         _ => Err(IdeviceError::UnexpectedResponse(
-             "unexpected response".into(),
-         )),
-@@ -1959,6 +1979,139 @@
-     }
- }
-
-+/// DSH pre-launch boundary: cancellation is safe before a launch RPC is sent.
-+pub async fn run_rsd_prelaunch<T>(
-+    cancel: &mut tokio::sync::watch::Receiver<bool>,
-+    limit: std::time::Duration,
-+    work: impl std::future::Future<Output = Result<T, IdeviceError>>,
-+) -> Result<Option<T>, IdeviceError> {
-+    tokio::select! {
-+        biased;
-+        _ = async { if !*cancel.borrow() { let _ = cancel.changed().await; } } => Ok(None),
-+        result = tokio::time::timeout(limit, work) =>
-+            result.map_err(|_| IdeviceError::TestRunnerTimeout)?.map(Some),
-+    }
-+}
-+
-+/// DSH launch boundary: never infer that cancellation undid a submitted launch.
-+pub async fn run_rsd_launch(
-+    limit: std::time::Duration,
-+    work: impl std::future::Future<Output = Result<u64, IdeviceError>>,
-+) -> Result<u64, IdeviceError> {
-+    let pid = tokio::time::timeout(limit, work).await
-+        .map_err(|_| IdeviceError::UnexpectedResponse("DSH_RUNNER_EXIT_UNCONFIRMED".into()))?
-+        .map_err(|_| IdeviceError::UnexpectedResponse("DSH_RUNNER_EXIT_UNCONFIRMED".into()))?;
-+    if pid == 0 || pid > u32::MAX as u64 {
-+        return Err(IdeviceError::UnexpectedResponse("DSH_RUNNER_EXIT_UNCONFIRMED".into()));
-+    }
-+    Ok(pid)
-+}
-+
-+/// Run an already authenticated RPPairing/RSD tunnel without a USB/lockdown host.
-+/// DSH addition: keep the original session helpers and launch only the requested
-+/// signed runner. Cancellation kills only the PID returned by this launch.
-+pub async fn run_rsd<L: XCUITestListener>(
-+    mut handle: crate::tcp::handle::AdapterHandle,
-+    handshake: RsdHandshake,
-+    cfg: TestConfig,
-+    ios_major_version: u8,
-+    listener: &mut L,
-+    mut cancel: tokio::sync::watch::Receiver<bool>,
-+) -> Result<(), IdeviceError> {
-+    if ios_major_version < 17 {
-+        return Err(IdeviceError::ServiceNotFound);
-+    }
-+    let connections = async {
-+        listener.bootstrap_stage("CONNECT_DVT");
-+        let dvt = rsd_connect(&mut handle, &handshake, "com.apple.instruments.dtservicehub", "dsh-dvt", true).await?;
-+        listener.bootstrap_stage("CONNECT_CONTROL");
-+        let ctrl = rsd_connect(&mut handle, &handshake, TESTMANAGERD_RSD_SERVICE, "dsh-ctrl", false).await?;
-+        listener.bootstrap_stage("CONNECT_MAIN");
-+        let main = rsd_connect(&mut handle, &handshake, TESTMANAGERD_RSD_SERVICE, "dsh-main", false).await?;
-+        Ok::<_, IdeviceError>(TestManagerConnections { ctrl, main, dvt, rsd_handles: vec![handle] })
-+    };
-+    let Some(mut conns) = run_rsd_prelaunch(&mut cancel, std::time::Duration::from_secs(90), connections).await?
-+        else { return Ok(()); };
-+    let session_id = uuid::Uuid::new_v4();
-+    let xctest_path = format!("/tmp/{}.xctestconfiguration", session_id.to_string().to_uppercase());
-+    let xctest_config = cfg.build_xctest_configuration(session_id, ios_major_version)?;
-+    let initialize = async {
-+        listener.bootstrap_stage("OPEN_CONTROL_PROXY");
-+        let mut ctrl = TestManagerProxy::open(&mut conns.ctrl, ios_major_version).await?;
-+        listener.bootstrap_stage("OPEN_MAIN_PROXY");
-+        let mut main = TestManagerProxy::open(&mut conns.main, ios_major_version).await?;
-+        listener.bootstrap_stage("INITIALIZE_SESSIONS");
-+        initialize_testmanager_sessions(&mut ctrl, &mut main, &xctest_config).await?;
-+        listener.bootstrap_stage("REGISTER_DRIVER");
-+        register_early_driver_channel_handler(&mut conns.main, &xctest_config).await;
-+        listener.bootstrap_stage("INITIALIZE_DAEMONS");
-+        initialize_testmanager_daemon_sessions(&mut ctrl, &mut main, ios_major_version,
-+                                              &session_id, &xctest_config).await?;
-+        Ok::<_, IdeviceError>((ctrl, main))
-+    };
-+    let Some((mut ctrl_proxy, mut main_proxy)) = run_rsd_prelaunch(&mut cancel,
-+        std::time::Duration::from_secs(90), initialize).await? else { return Ok(()); };
-+    listener.bootstrap_stage("OPEN_PROCESS_CONTROL");
-+    let Some(mut process_control) = run_rsd_prelaunch(&mut cancel,
-+        std::time::Duration::from_secs(10), XCTestProcessControlChannel::open(&mut conns.dvt)).await?
-+        else { return Ok(()); };
-+    if *cancel.borrow() { return Ok(()); }
-+    let (launch_args, launch_env, launch_options) = build_launch_env(
-+        ios_major_version, &session_id, &cfg.runner_app_path, &cfg.runner_app_container,
-+        cfg.config_name(), &xctest_path, cfg.runner_env.as_ref(), cfg.runner_args.as_deref());
-+    // Once launch is sent, retain the owner until it yields a PID or an error.
-+    // Do not cancel a partially sent launch then let a new owner race its cleanup.
-+    listener.bootstrap_stage("LAUNCH_RUNNER");
-+    let pid = run_rsd_launch(std::time::Duration::from_secs(30),
-+        process_control.launch_suspended_process(&cfg.runner_bundle_id, launch_args,
-+                                                launch_env, launch_options)).await?;
-+    listener.bootstrap_stage("RUNNER_LAUNCHED");
-+    let execution = async {
-+        listener.bootstrap_stage("AUTHORIZE_RUNNER");
-+        ctrl_proxy.authorize_test(ios_major_version, pid).await?;
-+        listener.bootstrap_stage("START_TEST_PLAN");
-+        let driver = start_test_plan_session(&mut conns.main, &mut main_proxy).await?;
-+        listener.bootstrap_stage("DISPATCH_TEST_PLAN");
-+        run_dispatch_loop_until_done_or_disconnect(&mut conns.main, driver, &xctest_config,
-+                                                   listener, None).await
-+    };
-+    let result = tokio::select! {
-+        biased;
-+        _ = async { if !*cancel.borrow() { let _ = cancel.changed().await; } } => Ok(()),
-+        result = execution => result,
-+    };
-+    // The single native owner is not released until this cleanup and the tunnel
-+    // have completed. Never look up a bundle PID: it could belong to a newer run.
-+    listener.bootstrap_stage("STOP_RUNNER");
-+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-+    let _ = tokio::time::timeout_at(deadline, process_control.service.kill_app_roundtrip(pid)).await;
-+    listener.bootstrap_stage("KILL_REQUESTED");
-+    drop(process_control);
-+    let cleanup = async {
-+        let pid = u32::try_from(pid).map_err(|_| IdeviceError::TestRunnerTimeout)?;
-+        let mut info = crate::services::dvt::device_info::DeviceInfoClient::new(&mut conns.dvt).await?;
-+        listener.bootstrap_stage("PROCESS_STATUS_OPEN");
-+        while info.is_running_pid(pid).await? {
-+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-+        }
-+        Ok::<_, IdeviceError>(())
-+    };
-+    match tokio::time::timeout_at(deadline, cleanup).await {
-+        Ok(Ok(())) => { listener.bootstrap_stage("PROCESS_EXIT_CONFIRMED"); result },
-+        Ok(Err(error)) => {
-+            let detail = format!("{error:?}");
-+            let variant = detail.split(['(', '{']).next().unwrap_or("unknown");
-+            let _ = listener.log_debug_message(&format!("PROCESS_STATUS_ERROR {variant}")).await;
-+            if let IdeviceError::UnexpectedResponse(message) = &error {
-+                if message.starts_with("isRunningPid") { let _ = listener.log_debug_message(message).await; }
-+            }
-+            listener.bootstrap_stage("PROCESS_STATUS_FAILED");
-+            Err(IdeviceError::UnexpectedResponse("DSH_RUNNER_EXIT_UNCONFIRMED".into()))
-+        },
-+        _ => { listener.bootstrap_stage("PROCESS_STATUS_TIMEOUT"); Err(IdeviceError::UnexpectedResponse("DSH_RUNNER_EXIT_UNCONFIRMED".into())) },
-+    }
-+}
-+
- impl XCUITestService {
-     /// Creates a new `XCUITestService` backed by the given provider.
-     pub fn new(provider: Arc<dyn IdeviceProvider>) -> Self {
-@@ -2208,3 +2361,44 @@
-         assert!(wda_port_overrides_from_runner_environment(Some(&runner_env)).is_err());
-     }
- }
-+
-+#[cfg(test)]
-+mod archive_reference_tests {
-+    use super::*;
-+
-+    fn archive(objects: Vec<Value>) -> AuxValue {
-+        let mut top = plist::Dictionary::new();
-+        top.insert("root".into(), Value::Uid(plist::Uid::new(1)));
-+        let mut root = plist::Dictionary::new();
-+        root.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
-+        root.insert("$version".into(), Value::Integer(100000.into()));
-+        root.insert("$top".into(), Value::Dictionary(top));
-+        root.insert("$objects".into(), Value::Array(objects));
-+        let mut bytes = Vec::new();
-+        Value::Dictionary(root).to_writer_binary(&mut bytes).unwrap();
-+        AuxValue::Array(bytes)
-+    }
-+
-+    #[test]
-+    fn resolves_custom_xctest_object_fields() {
-+        let mut activity = plist::Dictionary::new();
-+        activity.insert("title".into(), Value::Uid(plist::Uid::new(2)));
-+        activity.insert("$class".into(), Value::Uid(plist::Uid::new(3)));
-+        let mut class = plist::Dictionary::new();
-+        class.insert("$classname".into(), Value::String("XCActivityRecord".into()));
-+        let value = decode_aux_archive(&archive(vec![Value::String("$null".into()),
-+            Value::Dictionary(activity), Value::String("ready-example".into()),
-+            Value::Dictionary(class)])).unwrap();
-+        assert_eq!(XCActivityRecord::from_plist(&value).unwrap().title, "ready-example");
-+
-+        let mut identifier = plist::Dictionary::new();
-+        identifier.insert("c".into(), Value::Uid(plist::Uid::new(2)));
-+        let value = decode_aux_archive(&archive(vec![Value::String("$null".into()),
-+            Value::Dictionary(identifier), Value::Array(vec![Value::Uid(plist::Uid::new(3)),
-+                Value::Uid(plist::Uid::new(4))]), Value::String("PhoneRunnerUITests".into()),
-+            Value::String("testServe".into())])).unwrap();
-+        let id = XCTTestIdentifier::from_plist(&value).unwrap();
-+        assert_eq!(id.test_class(), "PhoneRunnerUITests");
-+        assert_eq!(id.test_method(), Some("testServe"));
-+    }
-+}
-diff --git a/idevice/src/http.rs b/idevice/src/http.rs
---- a/idevice/src/http.rs
-+++ b/idevice/src/http.rs
-@@ -14,6 +14,8 @@
-
- /// Maximum number of redirects to follow before giving up
- const MAX_REDIRECTS: usize = 10;
-+/// Header budget for the bounded one-shot path (including the final CRLF).
-+const MAX_BOUNDED_HEAD: usize = 16 * 1024;
-
- #[derive(Debug, Clone, Copy, PartialEq, Eq)]
- pub enum Method {
-@@ -77,7 +79,7 @@
-         let mut body = self.body;
-
-         for _ in 0..=MAX_REDIRECTS {
--            let resp = send_once(method, &url, &headers, &body).await?;
-+            let resp = send_once(method, &url, &headers, &body, None).await?;
-             match resp.status {
-                 301 | 302 | 303 | 307 | 308 => {
-                     let Some(location) = resp.header("location") else {
-@@ -103,6 +105,32 @@
-             "too many redirects (>{MAX_REDIRECTS})"
-         )))
-     }
-+
-+    /// Sends exactly once with a cap on all received HTTP bytes (headers,
-+    /// framing, trailers and body) and one deadline covering DNS, connection,
-+    /// TLS, request write and response read. Does not follow redirects, so a
-+    /// sensitive POST cannot move to another authority or downgrade to HTTP.
-+    pub async fn send_bounded(
-+        self,
-+        maximum_response: usize,
-+        deadline: std::time::Duration,
-+    ) -> Result<HttpResponse, IdeviceError> {
-+        if maximum_response == 0 || deadline.is_zero() {
-+            return Err(IdeviceError::Http("invalid HTTP response budget".into()));
-+        }
-+        response_deadline(
-+            deadline,
-+            send_once(self.method, &self.url, &self.headers, &self.body, Some(maximum_response)),
-+        ).await
-+    }
-+}
-+
-+async fn response_deadline<T>(
-+    deadline: std::time::Duration,
-+    operation: impl std::future::Future<Output = Result<T, IdeviceError>>,
-+) -> Result<T, IdeviceError> {
-+    tokio::time::timeout(deadline, operation).await
-+        .map_err(|_| IdeviceError::Http("HTTP request deadline exceeded".into()))?
- }
-
- pub async fn get(url: impl Into<String>) -> Result<HttpResponse, IdeviceError> {
-@@ -234,6 +262,7 @@
-     url: &str,
-     headers: &[(String, String)],
-     body: &[u8],
-+    maximum_response: Option<usize>,
- ) -> Result<HttpResponse, IdeviceError> {
-     let parsed = parse_url(url)?;
-     debug!("{} {} ({} body bytes)", method.as_str(), url, body.len());
-@@ -270,7 +299,7 @@
-     stream.write_all(&req).await?;
-     stream.flush().await?;
-
--    read_response(&mut stream).await
-+    read_response(&mut stream, maximum_response).await
- }
-
- fn push_header(buf: &mut Vec<u8>, name: &str, value: &str) {
-@@ -280,15 +309,24 @@
-     buf.extend_from_slice(b"\r\n");
- }
-
--async fn read_response(stream: &mut Box<dyn ReadWrite>) -> Result<HttpResponse, IdeviceError> {
-+async fn read_response(
-+    stream: &mut Box<dyn ReadWrite>,
-+    maximum: Option<usize>,
-+) -> Result<HttpResponse, IdeviceError> {
-     let mut buf = Vec::new();
-
-     // Read until the end of the header block.
-     let head_end = loop {
-         if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
-+            if maximum.is_some() && pos + 4 > MAX_BOUNDED_HEAD {
-+                return Err(IdeviceError::Http("HTTP response headers exceed limit".into()));
-+            }
-             break pos;
-         }
--        if !read_more(stream, &mut buf).await? {
-+        if maximum.is_some() && buf.len() >= MAX_BOUNDED_HEAD {
-+            return Err(IdeviceError::Http("HTTP response headers exceed limit".into()));
-+        }
-+        if !read_more(stream, &mut buf, maximum).await? {
-             return Err(IdeviceError::Http(
-                 "connection closed before HTTP headers were complete".into(),
-             ));
-@@ -302,27 +340,53 @@
-         .iter()
-         .find(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
-         .is_some_and(|(_, v)| v.to_ascii_lowercase().contains("chunked"));
--    let content_length = headers
-+    let content_length_header = headers
-         .iter()
--        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
--        .and_then(|(_, v)| v.trim().parse::<usize>().ok());
-+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"));
-+    let content_length = if maximum.is_some() {
-+        if headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case("content-length")).count() > 1
-+            || headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding")).count() > 1
-+            || (chunked && content_length_header.is_some()) {
-+            return Err(IdeviceError::Http("ambiguous HTTP response framing".into()));
-+        }
-+        if headers.iter().any(|(key, value)| key.eq_ignore_ascii_case("transfer-encoding")
-+            && !value.eq_ignore_ascii_case("chunked")) {
-+            return Err(IdeviceError::Http("unsupported HTTP transfer encoding".into()));
-+        }
-+        match content_length_header {
-+            Some((_, value)) if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) =>
-+                Some(value.parse::<usize>().map_err(|_| IdeviceError::Http("HTTP content length exceeds limit".into()))?),
-+            Some(_) => return Err(IdeviceError::Http("invalid HTTP content length".into())),
-+            None => None,
-+        }
-+    } else {
-+        content_length_header.and_then(|(_, value)| value.trim().parse::<usize>().ok())
-+    };
-
-     let body = if chunked {
-         // Connection: close means the peer closes after the final chunk, so read
-         // to end-of-stream and decode the complete chunked body.
--        while read_more(stream, &mut buf).await? {}
-+        while read_more(stream, &mut buf, maximum).await? {}
-         decode_chunked(&buf[body_start..])?
-     } else if let Some(len) = content_length {
--        while buf.len() < body_start + len {
--            if !read_more(stream, &mut buf).await? {
-+        let expected_end = body_start.checked_add(len)
-+            .ok_or_else(|| IdeviceError::Http("HTTP content length exceeds limit".into()))?;
-+        if maximum.is_some_and(|maximum| expected_end > maximum) {
-+            return Err(IdeviceError::Http("HTTP response exceeds limit".into()));
-+        }
-+        while buf.len() < expected_end {
-+            if !read_more(stream, &mut buf, maximum).await? {
-+                if maximum.is_some() {
-+                    return Err(IdeviceError::Http("truncated HTTP response body".into()));
-+                }
-                 break; // truncated; return what we have
-             }
-         }
--        let end = (body_start + len).min(buf.len());
-+        let end = expected_end.min(buf.len());
-         buf[body_start..end].to_vec()
-     } else {
-         // No framing info: read until the peer closes.
--        while read_more(stream, &mut buf).await? {}
-+        while read_more(stream, &mut buf, maximum).await? {}
-         buf[body_start..].to_vec()
-     };
-
-@@ -337,11 +401,18 @@
- async fn read_more(
-     stream: &mut Box<dyn ReadWrite>,
-     buf: &mut Vec<u8>,
-+    maximum: Option<usize>,
- ) -> Result<bool, IdeviceError> {
-     let mut tmp = [0u8; 16384];
--    let n = stream.read(&mut tmp).await?;
-+    let remaining = maximum.map(|maximum| maximum.saturating_sub(buf.len()));
-+    // A one-byte EOF probe is allowed at the limit; it is never appended.
-+    let wanted = remaining.map_or(tmp.len(), |left| left.saturating_add(1).min(tmp.len()));
-+    let n = stream.read(&mut tmp[..wanted]).await?;
-     if n == 0 {
-         return Ok(false);
-+    }
-+    if remaining.is_some_and(|left| n > left) {
-+        return Err(IdeviceError::Http("HTTP response exceeds limit".into()));
-     }
-     buf.extend_from_slice(&tmp[..n]);
-     Ok(true)
-@@ -392,17 +463,21 @@
-         let size = usize::from_str_radix(size_hex, 16).map_err(|_| err())?;
-         data = &data[line_end + 2..];
-         if size == 0 {
--            break; // last chunk; ignore any trailers
--        }
--        if data.len() < size + 2 {
-+            // The terminal chunk still needs its empty line (or a complete
-+            // trailer block); a truncated zero-size line is not a full body.
-+            if data == b"\r\n" || data.ends_with(b"\r\n\r\n") { break; }
-+            return Err(err());
-+        }
-+        let end = size.checked_add(2).ok_or_else(err)?;
-+        if data.len() < end {
-             return Err(err());
-         }
-         out.extend_from_slice(&data[..size]);
-         // Each chunk's data is followed by a CRLF.
--        if &data[size..size + 2] != b"\r\n" {
-+        if &data[size..end] != b"\r\n" {
-             return Err(err());
-         }
--        data = &data[size + 2..];
-+        data = &data[end..];
-     }
-     Ok(out)
- }
-@@ -534,3 +609,110 @@
-         assert_eq!(decode_chunked(body).unwrap(), b"abc");
-     }
- }
-+
-+
-+#[cfg(test)]
-+mod dsh_tss_bounds_tests {
-+    use super::*;
-+    use std::time::Duration;
-+
-+    async fn response(bytes: &[u8], maximum: usize) -> Result<HttpResponse, IdeviceError> {
-+        // Memory-only transport: there is no socket, DNS, server or TSS request.
-+        let (mut writer, reader) = tokio::io::duplex(bytes.len() + 1);
-+        writer.write_all(bytes).await.unwrap();
-+        drop(writer);
-+        let mut stream: Box<dyn ReadWrite> = Box::new(reader);
-+        read_response(&mut stream, Some(maximum)).await
-+    }
-+
-+    #[tokio::test]
-+    async fn exact_wire_limit_and_one_byte_over() {
-+        let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
-+        assert_eq!(response(wire, wire.len()).await.unwrap().body, b"hello");
-+        assert!(response(wire, wire.len() - 1).await.is_err());
-+    }
-+
-+    #[tokio::test]
-+    async fn declared_length_overflow_and_truncation_are_errors() {
-+        for wire in [
-+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", usize::MAX),
-+            "HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n".into(),
-+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhey".into(),
-+        ] {
-+            assert!(response(wire.as_bytes(), 1024 * 1024).await.is_err());
-+        }
-+    }
-+
-+    #[tokio::test]
-+    async fn eof_body_is_bounded_including_headers() {
-+        let wire = b"HTTP/1.1 200 OK\r\n\r\nhello";
-+        assert_eq!(response(wire, wire.len()).await.unwrap().body, b"hello");
-+        assert!(response(wire, wire.len() - 1).await.is_err());
-+    }
-+
-+    #[tokio::test]
-+    async fn chunked_total_includes_framing_and_requires_terminal() {
-+        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n";
-+        assert_eq!(response(wire, wire.len()).await.unwrap().body, b"hello");
-+        assert!(response(wire, wire.len() - 1).await.is_err());
-+        assert!(response(&wire[..wire.len() - 2], wire.len()).await.is_err());
-+        let overflow = format!("{:x}\r\n", usize::MAX);
-+        assert!(decode_chunked(overflow.as_bytes()).is_err());
-+    }
-+
-+    #[tokio::test]
-+    async fn headers_have_a_separate_small_limit() {
-+        let wire = format!("HTTP/1.1 200 OK\r\nX-Large: {}\r\nContent-Length: 0\r\n\r\n", "a".repeat(MAX_BOUNDED_HEAD));
-+        let error = response(wire.as_bytes(), 1024 * 1024).await.unwrap_err();
-+        assert!(error.to_string().contains("headers exceed limit"));
-+    }
-+
-+    #[tokio::test]
-+    async fn ambiguous_or_invalid_framing_is_rejected() {
-+        for headers in [
-+            "Content-Length: 0\r\nContent-Length: 0",
-+            "Transfer-Encoding: chunked\r\nContent-Length: 0",
-+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
-+            "Transfer-Encoding: gzip, chunked",
-+            "Content-Length: -1",
-+            "Content-Length: invalid",
-+        ] {
-+            let wire = format!("HTTP/1.1 200 OK\r\n{headers}\r\n\r\n0\r\n\r\n");
-+            assert!(response(wire.as_bytes(), 1024).await.is_err(), "{headers}");
-+        }
-+    }
-+
-+    #[tokio::test(start_paused = true)]
-+    async fn whole_operation_uses_one_deadline() {
-+        let started = tokio::time::Instant::now();
-+        let result: Result<(), IdeviceError> = response_deadline(Duration::from_secs(30), async {
-+            // Independent phases cannot each restart the 30-second budget.
-+            tokio::time::sleep(Duration::from_secs(20)).await;
-+            tokio::time::sleep(Duration::from_secs(20)).await;
-+            Ok(())
-+        }).await;
-+        assert!(result.unwrap_err().to_string().contains("deadline exceeded"));
-+        assert_eq!(started.elapsed(), Duration::from_secs(30));
-+    }
-+
-+    #[tokio::test(start_paused = true)]
-+    async fn stalled_read_timeout_drops_the_owned_stream() {
-+        let (mut peer, reader) = tokio::io::duplex(16);
-+        let result = response_deadline(Duration::from_secs(30), async move {
-+            let mut stream: Box<dyn ReadWrite> = Box::new(reader);
-+            read_response(&mut stream, Some(1024)).await
-+        }).await;
-+        assert!(result.unwrap_err().to_string().contains("deadline exceeded"));
-+        // The timeout cancels the operation by dropping its stream owner.
-+        assert!(peer.write_all(b"x").await.is_err());
-+    }
-+
-+    #[tokio::test(start_paused = true)]
-+    async fn operation_within_deadline_succeeds() {
-+        let result = response_deadline(Duration::from_secs(30), async {
-+            tokio::time::sleep(Duration::from_secs(29)).await;
-+            response(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 128).await
-+        }).await.unwrap();
-+        assert_eq!(result.body, b"ok");
-+    }
-+}
-diff --git a/idevice/src/tss.rs b/idevice/src/tss.rs
---- a/idevice/src/tss.rs
-+++ b/idevice/src/tss.rs
-@@ -14,7 +14,10 @@
- /// TSS client version string sent in requests
- const TSS_CLIENT_VERSION_STRING: &str = "libauthinstall-1033.0.2";
- /// Apple's TSS endpoint URL
--const TSS_CONTROLLER_ACTION_URL: &str = "http://gs.apple.com/TSS/controller?action=2";
-+const TSS_CONTROLLER_ACTION_URL: &str = "https://gs.apple.com/TSS/controller?action=2";
-+/// Full encoded HTTP response, including headers and transfer framing.
-+const TSS_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-+const TSS_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
-
- /// Represents a TSS request to Apple's signing server
- #[derive(Debug)]
-@@ -73,15 +76,20 @@
-             "Sending TSS request: {}",
-             crate::pretty_print_dictionary(&self.inner)
-         );
--        // The TSS controller is plain HTTP, so no TLS/crypto provider is needed.
-+        // A single authenticated HTTPS request. No redirect or HTTP fallback;
-+        // the deadline includes DNS/TCP/TLS and bounds every response read.
-         let res = crate::http::HttpRequest::post(TSS_CONTROLLER_ACTION_URL)
-             .header("Cache-Control", "no-cache")
-             .header("Content-type", "text/xml; charset=\"utf-8\"")
-             .header("User-Agent", "InetURL/1.0")
-             .body(plist_to_xml_bytes(&self.inner))
--            .send()
--            .await?
--            .text();
-+            .send_bounded(TSS_MAX_RESPONSE_BYTES, TSS_REQUEST_DEADLINE)
-+            .await?;
-+        if res.status != 200 {
-+            return Err(IdeviceError::Http("TSS HTTP status was not 200".into()));
-+        }
-+        let res = String::from_utf8(res.body)
-+            .map_err(|_| IdeviceError::Http("TSS response was not UTF-8".into()))?;
-
-         debug!("Apple responded with {res}");
-         let trimmed = res.trim_start_matches("STATUS=0&");
