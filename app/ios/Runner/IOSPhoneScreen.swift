@@ -86,7 +86,7 @@ final class IOSPhoneScreen {
   }
   typealias Recognizer = @Sendable (CGImage) throws -> [Text]
 
-  private struct Element: Sendable {
+  fileprivate struct Element: Sendable {
     let id: Int
     let text: String
     /// Unit rectangle with a TOP-left origin, matching the returned JPEG.
@@ -148,7 +148,7 @@ final class IOSPhoneScreen {
 
   private enum PreviewRequest: Equatable, Sendable { case required, bestEffort }
 
-  private struct Preview: Sendable {
+  fileprivate struct Preview: Sendable {
     let elements: [Element]
     let data: Data?
     let width: Int
@@ -156,7 +156,7 @@ final class IOSPhoneScreen {
   }
 
   /// Only owned data and geometry leave the analysis queue.
-  private struct Analysis: Sendable {
+  fileprivate struct Analysis: Sendable {
     let width: Int
     let height: Int
     let orientation: Int
