@@ -552,7 +552,14 @@ final class IOSPhoneScreen {
     for text in candidates + [candidates.joined(separator: " "), candidates.joined()] {
       if phrases.contains(where: text.contains) { return true }
       if text.range(of: #"\b(pin|otp|cvv|cvc|2fa|2-factor|two-factor)\b"#, options: .regularExpression) != nil { return true }
-      if text.range(of: #"([•●∙·◦▪⬤⦿]\s*){3,}|(\*\s*){3,}"#, options: .regularExpression) != nil { return true }
+    }
+    // Only flag 4+ masked bullets/asterisks in the app body (below status/nav bar)
+    // so WeChat's top-right "•••" More button and 3-dot ellipses do not false-positive.
+    for item in texts {
+      if let box = topLeft(item.bounds), box.midY < 0.12 { continue }
+      for raw in [item.text] + item.alternatives {
+        if raw.range(of: #"([•●∙·◦▪⬤⦿]\s*){4,}|(\*\s*){4,}"#, options: .regularExpression) != nil { return true }
+      }
     }
     return false
   }
@@ -590,7 +597,8 @@ final class IOSPhoneScreen {
     if found >= 2 { return true }
     let labels = bottom.map(\.0)
     let controls = ["空格", "换行", "換行", "发送", "發送", "完成", "搜索", "前往", "下一项", "下一項",
-      "分词", "分詞", "符号", "符號", "space", "return", "done", "search", "go", "next", "send", "123", "#+="]
+      "分词", "分詞", "符号", "符號", "拼", "英", "中", "拼音", "手写", "笔画", "↑", "abc",
+      "space", "return", "done", "search", "go", "next", "send", "123", "#+="]
     let matchedControls = controls.filter { control in labels.contains(where: { $0 == control }) }.count
     if found == 1 && matchedControls >= 1 { return true }
     let t9Groups = ["abc", "def", "ghi", "jkl", "mno", "pqrs", "tuv", "wxyz"]
@@ -600,7 +608,14 @@ final class IOSPhoneScreen {
     if matchedT9 >= 3 { return true }
     let coreKeys = ["空格", "space", "123", "分词", "分詞", "#+="]
     let hasCoreKey = coreKeys.contains { key in labels.contains(where: { $0 == key }) }
-    return hasCoreKey && matchedControls >= 2
+    if hasCoreKey && matchedControls >= 2 { return true }
+    // iOS 26/27 keyboard OCR often yields scattered single letter keys plus "123"/"拼"/"↑".
+    let singleLetters = Set(bottom.compactMap { item -> String? in
+      guard item.1.midY >= 0.65, item.0.count == 1,
+        let ch = item.0.first, ch.isASCII, ch.isLetter else { return nil }
+      return item.0
+    })
+    return singleLetters.count >= 4 && (hasCoreKey || labels.contains("拼") || labels.contains("↑") || labels.contains("英") || labels.contains("中"))
   }
 
   nonisolated private static func outputSize(width: Int, height: Int) -> (width: Int, height: Int) {
@@ -694,6 +709,8 @@ final class IOSPhoneScreen {
         visited[index] = 1
         if matches(index) { stack.append(index) }
       }
+      let bodyMinY = Double(height) * 0.12
+      let bodyMaxY = Double(height) * 0.85
       for start in 0..<count where visited[start] == 0 {
         visited[start] = 1
         guard matches(start) else { continue }
@@ -711,9 +728,12 @@ final class IOSPhoneScreen {
         }
         let w = maxX - minX + 1, h = maxY - minY + 1
         guard (2...24).contains(w), (2...24).contains(h), area >= 4 else { continue }
+        let centerY = Double(minY + maxY) / 2
+        // Exclude status bar (Dual-SIM signal dots), top nav bar ("•••"), and bottom keyboard/home area.
+        guard centerY >= bodyMinY, centerY <= bodyMaxY else { continue }
         let aspect = Double(w) / Double(h), density = Double(area) / Double(w * h)
         guard (0.65...1.5).contains(aspect), (0.45...0.93).contains(density) else { continue }
-        dots.append(Dot(x: Double(minX + maxX) / 2, y: Double(minY + maxY) / 2,
+        dots.append(Dot(x: Double(minX + maxX) / 2, y: centerY,
           diameter: Double(w + h) / 2))
         // A very dense ambiguous scene is not a basis for automatic input.
         if dots.count > 512 { return true }
@@ -723,12 +743,15 @@ final class IOSPhoneScreen {
           abs(dot.y - anchor.y) <= anchor.diameter * 0.45 &&
             (0.7...1.3).contains(dot.diameter / anchor.diameter)
         }.sorted { $0.x < $1.x }
-        guard row.count >= 3 else { continue }
-        for i in 2..<row.count {
-          let first = row[i - 1].x - row[i - 2].x, second = row[i].x - row[i - 1].x
+        // Require >=4 evenly spaced dots in the app body so 3-dot "•••" icons do not false-positive.
+        guard row.count >= 4 else { continue }
+        for i in 3..<row.count {
+          let g1 = row[i - 2].x - row[i - 3].x
+          let g2 = row[i - 1].x - row[i - 2].x
+          let g3 = row[i].x - row[i - 1].x
           let d = anchor.diameter
-          if (1.3 * d...4.5 * d).contains(first), (1.3 * d...4.5 * d).contains(second),
-            abs(first - second) <= max(first, second) * 0.35 { return true }
+          if (1.3 * d...4.5 * d).contains(g1), (1.3 * d...4.5 * d).contains(g2), (1.3 * d...4.5 * d).contains(g3),
+            abs(g1 - g2) <= max(g1, g2) * 0.35, abs(g2 - g3) <= max(g2, g3) * 0.35 { return true }
         }
       }
     }

@@ -1,16 +1,18 @@
 //! Bounded CoreDevice ABI. A successful HID result means transport dispatch,
 //! never proof that the foreground application has processed an input.
+use std::borrow::Cow;
 use std::ffi::{CString, c_char};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use idevice::{ReadWrite, RsdService};
+use idevice::{IdeviceError, ReadWrite, RemoteXpcClient, RsdService};
 use idevice::core_device::{AppServiceClient, ScreenCaptureServiceClient, ImageFormat,
     UniversalHidServiceClient, IndigoHidClient, MainKeyboardService, KeyboardUsage,
     ButtonState, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE};
 use idevice::springboardservices::SpringBoardServicesClient;
 use idevice::dvt::{remote_server::RemoteServerClient, screenshot::ScreenshotClient};
+use idevice::xpc::{Dictionary, XPCObject};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -24,6 +26,8 @@ const MAX_JSON: usize = 8192;
 const MAX_PNG: usize = 16 * 1024 * 1024;
 const MAX_APPS: usize = 1024 * 1024;
 const MAX_ASCII: usize = 1024;
+const MAX_PASTE_TEXT: usize = 4096;
+const MAX_SAVED_PASTEBOARD: usize = 4 * 1024 * 1024;
 const FRAME_LIFETIME_NS: u64 = 30_000_000_000;
 const SCREEN: &str = "com.apple.coredevice.screencaptureservice";
 const APPS: &str = "com.apple.coredevice.appservice";
@@ -31,6 +35,7 @@ const ORIENTATION: &str = "com.apple.springboardservices.shim.remote";
 const HID: &str = "com.apple.coredevice.hid.universalhidservice";
 const INDIGO: &str = "com.apple.coredevice.hid.indigo";
 const DISPLAY: &str = "com.apple.coredevice.displayservice";
+const PASTEBOARD: &str = "com.apple.coredevice.pasteboardservice";
 const DVT: &str = "com.apple.instruments.dtservicehub";
 // These establish the developer image's base services. Screenshot/input
 // support is probed separately: older images expose DVT rather than SCREEN.
@@ -145,11 +150,15 @@ enum Input {
     Swipe { from_x: f64, from_y: f64, to_x: f64, to_y: f64, duration_ms: u64, native_frame_id: String },
     Key { key: NamedKey, native_frame_id: String },
     Ascii { text: String, #[serde(default)] replace: bool, native_frame_id: String },
-    Paste { #[serde(default)] replace: bool, native_frame_id: String },
+    Paste { #[serde(default)] replace: bool, #[serde(default)] text: Option<String>, native_frame_id: String },
 }
 impl Drop for Input {
     fn drop(&mut self) {
-        if let Self::Ascii { text, .. } = self { text.zeroize(); }
+        match self {
+            Self::Ascii { text, .. } => text.zeroize(),
+            Self::Paste { text: Some(text), .. } => text.zeroize(),
+            _ => {}
+        }
     }
 }
 fn bundle_id(value: &str) -> bool {
@@ -184,7 +193,9 @@ impl Input {
             Self::Swipe { from_x, from_y, to_x, to_y, duration_ms, native_frame_id: id } =>
                 [from_x, from_y, to_x, to_y].into_iter().all(|v| coordinate(*v))
                     && (50..=2000).contains(duration_ms) && valid_frame(id),
-            Self::Key { native_frame_id: id, .. } | Self::Paste { native_frame_id: id, .. } => valid_frame(id),
+            Self::Key { native_frame_id: id, .. } => valid_frame(id),
+            Self::Paste { text, native_frame_id: id, .. } => valid_frame(id)
+                && text.as_ref().is_none_or(|t| !t.is_empty() && t.len() <= MAX_PASTE_TEXT && !t.contains('\0')),
             Self::Ascii { text, native_frame_id: id, .. } => valid_frame(id) && !text.is_empty()
                 && text.len() <= MAX_ASCII && text.bytes().all(|c| ascii_key(c).is_some()),
         };
@@ -686,6 +697,96 @@ impl Frame {
                 .is_some_and(|elapsed| elapsed <= FRAME_LIFETIME_NS)
     }
 }
+struct PasteboardClient {
+    inner: RemoteXpcClient<Box<dyn ReadWrite>>,
+}
+impl RsdService for PasteboardClient {
+    fn rsd_service_name() -> Cow<'static, str> { PASTEBOARD.into() }
+    async fn from_stream(stream: Box<dyn ReadWrite>) -> Result<Self, IdeviceError> {
+        let mut inner = RemoteXpcClient::new(stream).await?;
+        inner.do_handshake().await?;
+        Ok(Self { inner })
+    }
+}
+fn text_pasteboard_items(text: &str) -> Vec<XPCObject> {
+    const UTIS: [&str; 3] = ["public.utf8-plain-text", "public.plain-text", "public.text"];
+    let payload = text.as_bytes().to_vec();
+    let mut data_map = Dictionary::new();
+    let mut types = Vec::with_capacity(UTIS.len());
+    for uti in UTIS {
+        types.push(XPCObject::String(uti.into()));
+        let mut entry = Dictionary::new();
+        entry.insert("data".into(), XPCObject::Data(payload.clone()));
+        data_map.insert(uti.into(), XPCObject::Dictionary(entry));
+    }
+    let mut item = Dictionary::new();
+    item.insert("types".into(), XPCObject::Array(types));
+    item.insert("data".into(), XPCObject::Dictionary(data_map));
+    vec![XPCObject::Dictionary(item)]
+}
+fn immediate_pasteboard_items(reply: &plist::Value) -> Option<Vec<XPCObject>> {
+    let root = reply.as_dictionary()?;
+    if root.get("command").and_then(plist::Value::as_string) != Some("PULL_REPLY") { return None; }
+    let items = root.get("pasteboard")?.as_dictionary()?.get("items")?.as_array()?;
+    let mut saved = Vec::new();
+    let mut total_bytes: usize = 0;
+    for item in items {
+        let Some(dict) = item.as_dictionary() else { continue; };
+        let Some(types) = dict.get("types").and_then(plist::Value::as_array) else { continue; };
+        let Some(data) = dict.get("data").and_then(plist::Value::as_dictionary) else { continue; };
+        let mut kept_types = Vec::new();
+        let mut kept_data = Dictionary::new();
+        for uti in types.iter().filter_map(plist::Value::as_string) {
+            let Some(bytes) = data.get(uti)
+                .and_then(plist::Value::as_dictionary)
+                .and_then(|entry| entry.get("data"))
+                .and_then(plist::Value::as_data) else { continue; };
+            total_bytes = total_bytes.checked_add(bytes.len())?;
+            if total_bytes > MAX_SAVED_PASTEBOARD { return None; }
+            kept_types.push(XPCObject::String(uti.into()));
+            let mut entry = Dictionary::new();
+            entry.insert("data".into(), XPCObject::Data(bytes.to_vec()));
+            kept_data.insert(uti.into(), XPCObject::Dictionary(entry));
+        }
+        if !kept_types.is_empty() {
+            let mut out = Dictionary::new();
+            out.insert("types".into(), XPCObject::Array(kept_types));
+            out.insert("data".into(), XPCObject::Dictionary(kept_data));
+            saved.push(XPCObject::Dictionary(out));
+        }
+    }
+    Some(saved)
+}
+impl PasteboardClient {
+    async fn pull_immediate(&mut self) -> Result<Vec<XPCObject>, Failure> {
+        let mut policy = Dictionary::new();
+        policy.insert("promiseSecondary".into(), XPCObject::Dictionary(Dictionary::new()));
+        let mut req = Dictionary::new();
+        req.insert("command".into(), XPCObject::String("PULL".into()));
+        req.insert("pasteboardName".into(), XPCObject::String("general".into()));
+        req.insert("dataPolicy".into(), XPCObject::Dictionary(policy));
+        self.inner.send_object(req, true).await.map_err(|_| SERVICE)?;
+        let reply = self.inner.recv_any().await.map_err(|_| SERVICE)?;
+        immediate_pasteboard_items(&reply).ok_or(PROTOCOL)
+    }
+    async fn set_items(&mut self, items: Vec<XPCObject>) -> Result<(), Failure> {
+        let mut req = Dictionary::new();
+        req.insert("command".into(), XPCObject::String("SET".into()));
+        req.insert("pasteboardName".into(), XPCObject::String("general".into()));
+        req.insert("items".into(), XPCObject::Array(items));
+        req.insert("sourceMetadata".into(), XPCObject::Null);
+        self.inner.send_object(req, true).await.map_err(|_| SERVICE)?;
+        let reply = self.inner.recv_any().await.map_err(|_| SERVICE)?;
+        let cmd = reply.as_dictionary()
+            .and_then(|d| d.get("command"))
+            .and_then(plist::Value::as_string);
+        if matches!(cmd, Some("SET_REPLY") | Some("PUSH")) { Ok(()) } else { Err(PROTOCOL) }
+    }
+    async fn set_text(&mut self, text: &str) -> Result<(), Failure> {
+        self.set_items(text_pasteboard_items(text)).await
+    }
+}
+
 struct KeyboardLease { client: UniversalHidServiceClient<Box<dyn ReadWrite>>, service: MainKeyboardService }
 struct TouchLease { client: UniversalHidServiceClient<Box<dyn ReadWrite>>, x: u16, y: u16 }
 struct Session {
@@ -736,8 +837,9 @@ impl Session {
         let home = if input && self.tunnel.handshake.services.contains_key(INDIGO) {
             IndigoHidClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.is_ok()
         } else { false };
+        let pasteboard = input && self.tunnel.handshake.services.contains_key(PASTEBOARD);
         Ok(json!({"servicesReady":true,"screenshot":true,"apps":true,"launch":true,"touch":input,
-            "touchPortraitOnly":true,"keys":input,"ascii":input,"paste":input,"home":home}))
+            "touchPortraitOnly":true,"keys":input,"ascii":input,"paste":input,"pasteboard":pasteboard,"home":home}))
     }
     fn has_unconfirmed_resources(&self) -> bool {
         self.keyboard_unknown || self.keyboard.is_some() || self.touch.is_some() || self.home.is_some() || self.media.uncertain()
@@ -838,12 +940,32 @@ impl Session {
                 }
                 self.remove_keyboard().await?;
             }
-            Input::Paste { replace, .. } => {
+            Input::Paste { replace, text, .. } => {
+                let mut pb_client = None;
+                let mut saved_pb = None;
+                if let Some(text) = text {
+                    let mut pb = PasteboardClient::connect_rsd(&mut self.tunnel.adapter, &mut self.tunnel.handshake).await.map_err(|_| SERVICE)?;
+                    saved_pb = tokio::time::timeout(Duration::from_secs(2), pb.pull_immediate()).await.ok().and_then(Result::ok);
+                    self.confirm_frame(&frame, input.frame_id().unwrap()).await?;
+                    acted.store(true, Ordering::Release);
+                    pb.set_text(text).await?;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    pb_client = Some(pb);
+                }
                 self.create_keyboard(acted, &frame, input.frame_id().unwrap()).await?;
                 self.confirm_frame(&frame, input.frame_id().unwrap()).await?;
-                if *replace { self.keystroke(0x04, false, true, acted).await?; }
+                if *replace {
+                    self.keystroke(0x04, false, true, acted).await?;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
                 self.keystroke(0x19, false, true, acted).await?;
+                if pb_client.is_some() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
                 self.remove_keyboard().await?;
+                if let (Some(mut pb), Some(items)) = (pb_client, saved_pb) {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), pb.set_items(items)).await;
+                }
             }
             _ => return Err(PROTOCOL),
         }
@@ -1524,6 +1646,7 @@ mod tests {
             json!({"op":"key","key":"tab","nativeFrameId":FRAME_ID}),
             json!({"op":"paste","nativeFrameId":FRAME_ID}),
             json!({"op":"paste","replace":true,"nativeFrameId":FRAME_ID}),
+            json!({"op":"paste","replace":true,"text":"好的，收到，谢谢","nativeFrameId":FRAME_ID}),
         ] { assert!(Input::parse(value.to_string().as_bytes()).is_some(), "{value}"); }
         for value in [
             json!({"op":"tap","x":0.2,"y":0.3}),

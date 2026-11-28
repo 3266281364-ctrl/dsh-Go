@@ -211,9 +211,59 @@ final class IOSPhoneCoreActions {
     }
   }
 
+  private static func comparableText(_ value: String) -> String {
+    let filtered = value.unicodeScalars.filter { scalar in
+      !CharacterSet.whitespacesAndNewlines.contains(scalar)
+        && !CharacterSet.punctuationCharacters.contains(scalar)
+        && !CharacterSet.symbols.contains(scalar)
+    }
+    return String(String.UnicodeScalarView(filtered)).lowercased()
+  }
+
   private func type(_ plan: IOSPhoneOperation, point: CGPoint, frame: IOSPhoneScreen.FreshFrame,
                     request: IOSPhoneRequest, consent: IOSPhoneTaskConsent,
                     execution: Execution, current: @escaping () -> Bool) async throws -> IOSPhoneOutcome {
+    let capabilities = core.state["capabilities"] as? [String: Bool] ?? [:]
+    if capabilities["pasteboard"] == true {
+      let focus = try await focusInput(point: point, frame: frame, execution: execution, current: current)
+      let evidence = focus.evidence
+      try requireBackground(current)
+      let text = plan.text!
+      _ = try await send(["op": "paste", "replace": true, "text": text, "nativeFrameId": focus.nativeFrameID], execution, current: current)
+      var after = try await capture(execution, current: current)
+      var readback = try await screen.inspectInput(reply: after, binding: execution.binding, current: current)
+      guard !readback.sensitive else { throw IOSPhoneScreenError.sensitive }
+      let needle = Self.comparableText(text)
+      func appearsIn(_ recognized: String) -> Bool {
+        if recognized.contains(text) { return true }
+        guard !needle.isEmpty else { return false }
+        return Self.comparableText(recognized).contains(needle)
+      }
+      let deadline = Date().addingTimeInterval(2.5)
+      while !appearsIn(readback.recognizedText), Date() < deadline {
+        try requireBackground(current)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        after = try await capture(execution, current: current)
+        readback = try await screen.inspectInput(reply: after, binding: execution.binding, current: current)
+        guard !readback.sensitive else { throw IOSPhoneScreenError.sensitive }
+      }
+      let observedNewText = !appearsIn(evidence.recognizedText) && appearsIn(readback.recognizedText)
+      var prefix = "已通过 CoreDevice 虚拟键盘直接注入文字；OCR " + (observedNewText
+        ? "看到了此前没有的输入文字。"
+        : "未完整回读全部字符（长文或标点可能被遮挡），请核对屏幕，不要盲目重试。")
+      if plan.submits {
+        if (observedNewText || appearsIn(readback.recognizedText)), let next = after.metadata.nativeFrameId {
+          _ = try await send(["op": "key", "key": "enter", "nativeFrameId": next], execution, current: current)
+          try await Task.sleep(nanoseconds: 250_000_000)
+          prefix += "\n回车已派发；不保证应用已经发送或提交。"
+          after = try await capture(execution, current: current)
+        } else {
+          prefix += "\n未通过 OCR 核实到完整输入，本次没有自动按回车；请查看下方屏幕决定是否点击发送／搜索键。"
+        }
+      }
+      let output = try await observe(after, execution, image: false, detail: false, current: current)
+      return .success(prefix + "\n" + output.text)
+    }
     let clipboard = IOSPhoneClipboard.shared
     defer {
       // A failed foreground write may retain a snapshot before prepare returns
